@@ -2,10 +2,10 @@
 
 import json
 import math
-import os
 import signal
 import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import warnings
@@ -23,7 +23,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import Gdk, GdkPixbuf, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 from cache.metadata import MetadataStore
 from wallpaper.repository import WallpaperRepository
@@ -33,7 +33,6 @@ from ui.settings import SettingsView
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
-CACHE_SCRIPT = APP_DIR / "scripts" / "cache.sh"
 COMMANDS_SCRIPT = APP_DIR / "scripts" / "commands.sh"
 
 
@@ -110,7 +109,12 @@ class WallpaperPicker:
         self.press_x = None
         self.press_y = None
 
-        self.images = {}
+        self.images = OrderedDict()
+        self.image_load_pending = set()
+        self.failed_images = set()
+        self.cache_process = None
+        self.cache_poll_source = None
+        self.cache_restart_requested = False
         self.wallpapers = []
 
         self.area = Gtk.DrawingArea()
@@ -366,15 +370,6 @@ class WallpaperPicker:
 
     def show(self):
         self.refresh_wallpapers()
-
-        try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            self.start_cache_generation()
-            self.update_metadata()
-            self.load_cached_images()
-        except OSError:
-            pass
-
         self.update_color_filter()
 
         display = self.window.get_display()
@@ -395,6 +390,7 @@ class WallpaperPicker:
             self.ensure_visible(self.selected_index)
 
         self.area.grab_focus()
+        self.start_cache_generation()
 
     def on_resize(self, _area, width, height):
         self.panel_y, self.panel_h = self.get_panel_geometry(width, height)
@@ -440,47 +436,145 @@ class WallpaperPicker:
 
         self.area.queue_draw()
 
-    def load_cached_image(self, wall):
-        cache_path = self.cache_dir / wall.name
+    def request_image_load(self, wall):
+        name = wall.name
+        cache_path = self.cache_dir / name
 
-        if not cache_path.is_file():
+        if name in self.images or name in self.image_load_pending or name in self.failed_images or not cache_path.is_file():
             return
 
+        self.image_load_pending.add(name)
+        GLib.idle_add(self.load_cached_image, wall)
+
+    def load_cached_image(self, wall):
+        name = wall.name
+        self.image_load_pending.discard(name)
+        cache_path = self.cache_dir / name
+
+        if not cache_path.is_file() or name in self.images:
+            return GLib.SOURCE_REMOVE
+
         try:
+            initial_stat = cache_path.stat()
             pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
+            final_stat = cache_path.stat()
+
+            if (initial_stat.st_mtime_ns, initial_stat.st_size) != (final_stat.st_mtime_ns, final_stat.st_size):
+                self.image_load_pending.add(name)
+                GLib.idle_add(self.load_cached_image, wall)
+                return GLib.SOURCE_REMOVE
+
             width = pixbuf.get_width()
             height = pixbuf.get_height()
 
             surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
             surface_cr = cairo.Context(surface)
-
             Gdk.cairo_set_source_pixbuf(surface_cr, pixbuf, 0, 0)
             surface_cr.paint()
 
-            self.images[wall.name] = (surface, width, height)
-
+            self.images[name] = (surface, width, height, final_stat.st_mtime_ns, final_stat.st_size)
+            self.images.move_to_end(name)
+            self.trim_image_cache()
+            self.area.queue_draw()
         except Exception as exc:
+            self.failed_images.add(name)
             print(f"Failed to load thumbnail {cache_path}: {exc}", file=sys.stderr)
+            try:
+                cache_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.start_cache_generation()
 
-    def load_cached_images(self):
-        self.images.clear()
+        return GLib.SOURCE_REMOVE
 
-        for wall in self.wallpapers:
-            self.load_cached_image(wall)
+    def trim_image_cache(self):
+        limit = max(16, self.count_visible + 8)
+
+        while len(self.images) > limit:
+            self.images.popitem(last=False)
+
+    def refresh_loaded_cache_entries(self):
+        for name, image_info in list(self.images.items()):
+            try:
+                current_stat = (self.cache_dir / name).stat()
+                current_signature = (current_stat.st_mtime_ns, current_stat.st_size)
+            except OSError:
+                current_signature = None
+
+            if current_signature != (image_info[3], image_info[4]):
+                self.images.pop(name, None)
 
     def start_cache_generation(self):
-        if not CACHE_SCRIPT.is_file():
-            print(f"Missing {CACHE_SCRIPT}", file=sys.stderr)
+        if self.cache_process is not None and self.cache_process.poll() is None:
+            self.cache_restart_requested = True
             return
 
-        if not os.access(CACHE_SCRIPT, os.X_OK):
-            print(f"{CACHE_SCRIPT} is not executable", file=sys.stderr)
-            return
+        self.cache_restart_requested = False
 
         try:
-            subprocess.run([str(CACHE_SCRIPT), str(APP_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.cache_process = subprocess.Popen(
+                [sys.executable, "-m", "cache.manager", str(APP_DIR)],
+                cwd=str(APP_DIR),
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.cache_poll_source = GLib.timeout_add(500, self.on_cache_process_check)
         except OSError as exc:
-            print(f"Failed to run cache script: {exc}", file=sys.stderr)
+            self.cache_process = None
+            print(f"Failed to start cache generation: {exc}", file=sys.stderr)
+
+    def on_cache_process_check(self):
+        if self.cache_process is None:
+            self.cache_poll_source = None
+            return GLib.SOURCE_REMOVE
+
+        return_code = self.cache_process.poll()
+        if return_code is None:
+            self.area.queue_draw()
+            return GLib.SOURCE_CONTINUE
+
+        self.cache_process = None
+        self.cache_poll_source = None
+
+        if return_code != 0:
+            print(f"Cache generation exited with status {return_code}", file=sys.stderr)
+
+        restart_requested = self.cache_restart_requested
+        self.cache_restart_requested = False
+
+        self.update_metadata()
+        self.update_color_filter()
+        self.refresh_loaded_cache_entries()
+        self.failed_images.clear()
+
+        if self.active_color is not None:
+            available_colors = self.repository.get_available_colors()
+
+            if self.active_color not in available_colors:
+                self.active_color = None
+                self.color_filter.set_active(None)
+
+            if not self.color_filter.search_mode:
+                selected_wallpaper = self.wallpapers[self.selected_index] if self.wallpapers and self.selected_index < len(self.wallpapers) else None
+                self.wallpapers = self.repository.filter_by_color(self.active_color)
+
+                if selected_wallpaper in self.wallpapers:
+                    self.selected_index = self.wallpapers.index(selected_wallpaper)
+                else:
+                    self.selected_index = min(self.selected_index, max(0, len(self.wallpapers) - 1))
+
+                self.visual_selection = float(self.selected_index)
+                self.target_selection = float(self.selected_index)
+                if self.wallpapers:
+                    self.ensure_visible(self.selected_index)
+
+        self.area.queue_draw()
+
+        if restart_requested:
+            self.start_cache_generation()
+
+        return GLib.SOURCE_REMOVE
 
     def panel_metrics(self, width):
         tile_width = width / self.count_visible - 10.0
@@ -763,6 +857,11 @@ class WallpaperPicker:
         cr.clip()
 
         image_info = self.images.get(path.name)
+
+        if image_info is None:
+            self.request_image_load(path)
+        else:
+            self.images.move_to_end(path.name)
 
         if image_info is not None:
             filter_type = cairo.FILTER_GOOD if distance < 0.5 else cairo.FILTER_NEAREST

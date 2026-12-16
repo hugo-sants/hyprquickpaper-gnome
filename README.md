@@ -9,6 +9,8 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Fast keyboard-optimized wallpaper navigation
 - Selected wallpaper remains highlighted while other wallpapers stay visible
 - Supports large wallpaper collections
+- Generates and updates thumbnail cache in the background
+- Loads only the thumbnails needed by the visible carousel
 - Filename search
 - Visual color filtering
 - Mouse selection and navigation
@@ -39,8 +41,7 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - GTK 4
 - PyGObject
 - Pycairo
-- `jq`
-- ImageMagick
+- GdkPixbuf
 - GNOME `gsettings`
 
 #### Fedora
@@ -51,8 +52,7 @@ sudo dnf install \
     python3-gobject \
     python3-cairo \
     glib2 \
-    jq \
-    ImageMagick
+    gdk-pixbuf2
 ```
 
 #### Ubuntu / Debian
@@ -66,8 +66,7 @@ sudo apt install \
     python3-gi-cairo \
     gir1.2-gtk-4.0 \
     libglib2.0-bin \
-    jq \
-    imagemagick
+    gir1.2-gdkpixbuf-2.0
 ```
 
 #### Arch Linux
@@ -78,8 +77,7 @@ sudo pacman -S \
     python-gobject \
     python-cairo \
     glib2 \
-    jq \
-    imagemagick
+    gdk-pixbuf2
 ```
 
 Other distributions may require equivalent packages, including GdkPixbuf and GTK 4 introspection data.

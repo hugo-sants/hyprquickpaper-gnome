@@ -1,5 +1,4 @@
 import json
-import sys
 from pathlib import Path
 
 import gi
@@ -23,8 +22,9 @@ class MetadataStore:
 
         try:
             with self.path.open("r", encoding="utf-8") as file:
-                self.data = json.load(file)
-        except (OSError, json.JSONDecodeError):
+                data = json.load(file)
+            self.data = data if isinstance(data, dict) else {}
+        except (OSError, UnicodeError, json.JSONDecodeError):
             self.data = {}
 
         return self.data
@@ -50,72 +50,66 @@ class MetadataStore:
         temporary_path.replace(self.path)
 
     def get(self, filename):
-        return self.data.get(filename)
+        entry = self.data.get(filename)
+        return entry if isinstance(entry, dict) else None
 
-    def set(self, filename, mtime, dominant_color, color_group):
+    def set(self, filename, wallpaper_path, source_stat, thumbnail_stat, dominant_color, color_group, cache_version):
         self.data[filename] = {
-            "mtime": mtime,
+            "source": str(Path(wallpaper_path).resolve()),
+            "mtime": source_stat.st_mtime,
+            "mtime_ns": source_stat.st_mtime_ns,
+            "size": source_stat.st_size,
+            "device": source_stat.st_dev,
+            "inode": source_stat.st_ino,
+            "thumbnail_mtime_ns": thumbnail_stat.st_mtime_ns,
+            "thumbnail_size": thumbnail_stat.st_size,
+            "thumbnail_version": cache_version,
             "dominant_color": dominant_color,
             "color_group": color_group,
         }
 
-    def is_current(self, filename, mtime):
+    def is_current(self, filename, wallpaper_path, source_stat, thumbnail_stat, cache_version):
         entry = self.get(filename)
 
         return (
             entry is not None
-            and entry.get("mtime") == mtime
+            and entry.get("source") == str(Path(wallpaper_path).resolve())
+            and entry.get("mtime_ns") == source_stat.st_mtime_ns
+            and entry.get("size") == source_stat.st_size
+            and entry.get("device") == source_stat.st_dev
+            and entry.get("inode") == source_stat.st_ino
+            and entry.get("thumbnail_mtime_ns") == thumbnail_stat.st_mtime_ns
+            and entry.get("thumbnail_size") == thumbnail_stat.st_size
+            and entry.get("thumbnail_version") == cache_version
         )
 
-    def update_from_thumbnail(
-        self,
-        wallpaper_path,
-        thumbnail_path,
-    ):
+    def update_from_thumbnail(self, wallpaper_path, thumbnail_path, cache_version=1):
         wallpaper_path = Path(wallpaper_path).expanduser()
         thumbnail_path = Path(thumbnail_path).expanduser()
-
         filename = wallpaper_path.name
 
         try:
-            mtime = wallpaper_path.stat().st_mtime
+            source_stat = wallpaper_path.stat()
+            thumbnail_stat = thumbnail_path.stat()
         except OSError:
             return False
 
-        if self.is_current(filename, mtime):
+        if thumbnail_stat.st_size <= 0:
             return False
 
-        if not thumbnail_path.is_file():
+        if self.is_current(filename, wallpaper_path, source_stat, thumbnail_stat, cache_version):
             return False
 
         try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file(
-                str(thumbnail_path)
-            )
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(thumbnail_path))
         except Exception:
             return False
 
         red, green, blue = self.get_dominant_color(pixbuf)
+        dominant_color = rgb_to_hex(red, green, blue)
+        color_group = classify_rgb(red, green, blue)
 
-        dominant_color = rgb_to_hex(
-            red,
-            green,
-            blue,
-        )
-
-        color_group = classify_rgb(
-            red,
-            green,
-            blue,
-        )
-
-        self.set(
-            filename,
-            mtime,
-            dominant_color,
-            color_group,
-        )
-
+        self.set(filename, wallpaper_path, source_stat, thumbnail_stat, dominant_color, color_group, cache_version)
         return True
 
     @staticmethod
@@ -515,63 +509,3 @@ class MetadataStore:
             for filename, entry in self.data.items()
             if filename in filenames
         }
-
-
-def process_directory(wallpaper_path, cache_path):
-    wallpaper_path = Path(wallpaper_path).expanduser()
-    cache_path = Path(cache_path).expanduser()
-
-    metadata_path = cache_path / "metadata.json"
-
-    store = MetadataStore(metadata_path)
-    store.load()
-
-    filenames = []
-
-    try:
-        wallpapers = sorted(
-            (
-                path
-                for path in wallpaper_path.iterdir()
-                if path.is_file()
-                and path.suffix.lower()
-                in {".jpg", ".jpeg", ".png"}
-            ),
-            key=lambda path: path.name.lower(),
-        )
-    except OSError:
-        return
-
-    for wallpaper in wallpapers:
-        filenames.append(wallpaper.name)
-
-        thumbnail = cache_path / wallpaper.name
-
-        store.update_from_thumbnail(
-            wallpaper,
-            thumbnail,
-        )
-
-    store.remove_missing(filenames)
-    store.save()
-
-
-def main():
-    if len(sys.argv) != 3:
-        print(
-            "Usage: python3 -m cache.metadata "
-            "/path/to/wallpapers /path/to/cache",
-            file=sys.stderr,
-        )
-        return 1
-
-    process_directory(
-        sys.argv[1],
-        sys.argv[2],
-    )
-
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
