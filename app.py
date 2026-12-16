@@ -2,36 +2,28 @@
 
 import json
 import math
-import os
 import signal
 import subprocess
 import sys
-import warnings
 from collections import OrderedDict
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
-# The carousel is rendered by Cairo; avoid initializing the GL renderer.
-os.environ["GSK_RENDERER"] = "cairo"
-
-warnings.filterwarnings(
-    "ignore",
-    message="Gdk.cairo_set_source_pixbuf is deprecated",
-    category=DeprecationWarning,
-)
-
-import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
 
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GLib, Gsk, Graphene, Gtk
 
 from cache.metadata import MetadataStore
 from wallpaper.repository import WallpaperRepository
+from ui.carousel_canvas import CarouselCanvas
 from ui.color_filter import ColorFilter
 from ui.settings import SettingsView
+from ui.texture_mask import load_masked_texture
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -75,6 +67,7 @@ class WallpaperPicker:
 
         # Appearance customization: change the selected border color.
         self.border_color = self.parse_color(self.config.get("border_color", "#4B4B50"))
+        self.selection_stroke = Gsk.Stroke.new(4.0)
 
         self.panel_height = 500
         self.filter_height = 64
@@ -114,8 +107,16 @@ class WallpaperPicker:
         self.press_y = None
 
         self.images = OrderedDict()
+        self.masked_images = OrderedDict()
+        self.image_loads = {}
+        self.mask_loads = {}
+        self.visible_image_names = set()
         self.image_cache_bytes = 0
         self.image_cache_limit = 80 * 1024 * 1024
+        self.image_load_executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="hyprquickpaper-texture",
+        )
         self.max_fps = max(0, min(240, int(self.config.get("max_fps", 0))))
         self.shutting_down = False
         self.cache_process = None
@@ -123,13 +124,7 @@ class WallpaperPicker:
         self.cache_restart_requested = False
         self.wallpapers = []
 
-        self.area = Gtk.DrawingArea()
-        self.area.set_focusable(True)
-        self.area.set_hexpand(True)
-        self.area.set_vexpand(True)
-        self.area.set_size_request(1, 1)
-        self.area.set_draw_func(self.draw)
-        self.area.connect("resize", self.on_resize)
+        self.area = CarouselCanvas(self)
 
         self.color_filter = ColorFilter(self.apply_color_filter, self.apply_search_filter, self.on_search_key, self.show_settings)
 
@@ -454,6 +449,33 @@ class WallpaperPicker:
         self.prepare_visible_images()
         self.area.queue_draw()
 
+    @staticmethod
+    def load_image_texture(cache_path):
+        initial_stat = cache_path.stat()
+        if initial_stat.st_size <= 0:
+            raise OSError("Thumbnail file is empty")
+
+        texture = Gdk.Texture.new_from_filename(str(cache_path))
+        final_stat = cache_path.stat()
+
+        initial_signature = (initial_stat.st_mtime_ns, initial_stat.st_size)
+        final_signature = (final_stat.st_mtime_ns, final_stat.st_size)
+        if initial_signature != final_signature:
+            return None
+
+        width = texture.get_width()
+        height = texture.get_height()
+        image_bytes = width * height * 4
+
+        return (
+            texture,
+            width,
+            height,
+            final_stat.st_mtime_ns,
+            final_stat.st_size,
+            image_bytes,
+        )
+
     def request_image_load(self, wall):
         name = wall.name
 
@@ -461,57 +483,168 @@ class WallpaperPicker:
             self.images.move_to_end(name)
             return True
 
-        if self.shutting_down:
+        if name in self.image_loads or self.shutting_down:
             return False
 
         cache_path = self.cache_dir / name
 
         try:
-            initial_stat = cache_path.stat()
-            if initial_stat.st_size <= 0:
-                raise OSError("Thumbnail file is empty")
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
-            width = pixbuf.get_width()
-            height = pixbuf.get_height()
-            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
-            surface_context = cairo.Context(surface)
-            Gdk.cairo_set_source_pixbuf(surface_context, pixbuf, 0, 0)
-            surface_context.paint()
-            surface_context = None
-            pixbuf = None
-            surface.flush()
-            final_stat = cache_path.stat()
-        except FileNotFoundError:
+            future = self.image_load_executor.submit(
+                self.load_image_texture,
+                cache_path,
+            )
+        except RuntimeError:
             return False
+
+        self.image_loads[name] = future
+        future.add_done_callback(
+            lambda completed, image_name=name: GLib.idle_add(
+                self.finish_image_load,
+                image_name,
+                completed,
+            )
+        )
+        return False
+
+    def finish_image_load(self, name, future):
+        if self.image_loads.get(name) is not future:
+            return GLib.SOURCE_REMOVE
+        self.image_loads.pop(name, None)
+
+        if self.shutting_down:
+            return GLib.SOURCE_REMOVE
+
+        try:
+            image_info = future.result()
+        except (CancelledError, FileNotFoundError):
+            return GLib.SOURCE_REMOVE
         except Exception as exc:
+            cache_path = self.cache_dir / name
             print(f"Failed to load thumbnail {cache_path}: {exc}", file=sys.stderr)
             try:
                 cache_path.unlink(missing_ok=True)
             except OSError:
                 pass
             self.start_cache_generation()
-            return False
+            return GLib.SOURCE_REMOVE
 
-        if (initial_stat.st_mtime_ns, initial_stat.st_size) != (final_stat.st_mtime_ns, final_stat.st_size):
-            return False
+        if image_info is None:
+            return GLib.SOURCE_REMOVE
 
-        image_bytes = surface.get_stride() * height
-        self.images[name] = (
-            surface,
-            width,
-            height,
-            final_stat.st_mtime_ns,
-            final_stat.st_size,
-            image_bytes,
-        )
-        self.image_cache_bytes += image_bytes
+        self.images[name] = image_info
+        self.image_cache_bytes += image_info[5]
         self.images.move_to_end(name)
-        return True
+        self.trim_image_cache(self.visible_image_names)
+
+        if name in self.visible_image_names:
+            self.request_mask_load(name)
+            self.area.queue_draw()
+
+        return GLib.SOURCE_REMOVE
+
+    def mask_geometry(self):
+        return (
+            round(self.tile_width, 3),
+            round(self.panel_h, 3),
+            round(self.shear_abs, 4),
+        )
+
+    def request_mask_load(self, name):
+        if (
+            self.shutting_down
+            or name not in self.visible_image_names
+            or self.tile_width <= 0
+            or self.panel_h <= 0
+            or name not in self.images
+        ):
+            return
+
+        geometry = self.mask_geometry()
+        cached = self.masked_images.get(name)
+        if cached is not None and cached[3] == geometry:
+            self.masked_images.move_to_end(name)
+            return
+        if cached is not None:
+            self.masked_images.pop(name, None)
+            self.image_cache_bytes = max(0, self.image_cache_bytes - cached[4])
+
+        pending = self.mask_loads.get(name)
+        if pending is not None:
+            pending_future, pending_geometry = pending
+            if pending_geometry == geometry:
+                return
+            if pending_future.cancel():
+                self.mask_loads.pop(name, None)
+            else:
+                return
+
+        image_info = self.images[name]
+        expected_signature = (image_info[3], image_info[4])
+        try:
+            future = self.image_load_executor.submit(
+                load_masked_texture,
+                self.cache_dir / name,
+                self.tile_width,
+                self.panel_h,
+                self.shear_abs,
+                expected_signature,
+            )
+        except RuntimeError:
+            return
+
+        self.mask_loads[name] = (future, geometry)
+        future.add_done_callback(
+            lambda completed, image_name=name, mask_geometry=geometry: GLib.idle_add(
+                self.finish_mask_load,
+                image_name,
+                mask_geometry,
+                completed,
+            )
+        )
+
+    def finish_mask_load(self, name, geometry, future):
+        pending = self.mask_loads.get(name)
+        if pending is None or pending[0] is not future:
+            return GLib.SOURCE_REMOVE
+        self.mask_loads.pop(name, None)
+
+        if self.shutting_down:
+            return GLib.SOURCE_REMOVE
+
+        try:
+            mask_info = future.result()
+        except (CancelledError, FileNotFoundError):
+            return GLib.SOURCE_REMOVE
+        except Exception as exc:
+            print(f"Failed to prepare carousel mask for {name}: {exc}", file=sys.stderr)
+            return GLib.SOURCE_REMOVE
+
+        if mask_info is None or name not in self.images or name not in self.visible_image_names:
+            return GLib.SOURCE_REMOVE
+
+        if geometry != self.mask_geometry():
+            self.request_mask_load(name)
+            return GLib.SOURCE_REMOVE
+
+        self.masked_images[name] = mask_info
+        self.masked_images.move_to_end(name)
+        self.image_cache_bytes += mask_info[4]
+        self.trim_image_cache(self.visible_image_names)
+        self.area.queue_draw()
+        return GLib.SOURCE_REMOVE
 
     def remove_cached_image(self, name):
         image_info = self.images.pop(name, None)
         if image_info is not None:
             self.image_cache_bytes = max(0, self.image_cache_bytes - image_info[5])
+
+        mask_info = self.masked_images.pop(name, None)
+        if mask_info is not None:
+            self.image_cache_bytes = max(0, self.image_cache_bytes - mask_info[4])
+
+        pending_mask = self.mask_loads.pop(name, None)
+        if pending_mask is not None:
+            pending_mask[0].cancel()
 
     def trim_image_cache(self, protected_names=()):
         protected_names = set(protected_names)
@@ -615,32 +748,21 @@ class WallpaperPicker:
         return tile_width, step
 
     @staticmethod
-    def draw_cover_surface(cr, surface, surface_width, surface_height, x, y, width, height, filter_type):
-        if surface_width <= 0 or surface_height <= 0 or width <= 0 or height <= 0:
-            return
+    def build_tile_path(left, top, right, bottom, shear_offset):
+        builder = Gsk.PathBuilder.new()
+        builder.move_to(left + shear_offset, top)
+        builder.line_to(right + shear_offset, top)
+        builder.line_to(right, bottom)
+        builder.line_to(left, bottom)
+        builder.close()
+        return builder.to_path()
 
-        scale = max(width / surface_width, height / surface_height)
-        draw_width = surface_width * scale
-        draw_height = surface_height * scale
-        offset_x = x + (width - draw_width) / 2.0
-        offset_y = y + (height - draw_height) / 2.0
-
-        cr.save()
-        cr.rectangle(x, y, width, height)
-        cr.clip()
-        cr.translate(offset_x, offset_y)
-        cr.scale(scale, scale)
-        cr.set_source_surface(surface, 0, 0)
-        cr.get_source().set_filter(filter_type)
-        cr.paint()
-        cr.restore()
-
-    def draw_tile(self, cr, path, x, y, tile_width, tile_height, distance, selected):
+    def draw_tile(self, snapshot, path, x, y, tile_width, tile_height, distance, selected):
         image_info = self.images.get(path.name)
         if image_info is None:
             return
 
-        surface, image_width, image_height = image_info[:3]
+        texture, image_width, image_height = image_info[:3]
         center_x = tile_width / 2.0
         center_y = tile_height / 2.0
         selection_progress = max(0.0, 1.0 - distance)
@@ -655,46 +777,57 @@ class WallpaperPicker:
         left -= shear_offset / 2.0
         right -= shear_offset / 2.0
 
-        cr.save()
-        cr.move_to(left + shear_offset, top)
-        cr.line_to(right + shear_offset, top)
-        cr.line_to(right, bottom)
-        cr.line_to(left, bottom)
-        cr.close_path()
-        cr.clip()
+        cover_width = scaled_width + shear_offset
+        mask_info = self.masked_images.get(path.name)
+        if (
+            selection_progress <= 1e-6
+            and mask_info is not None
+            and mask_info[3] == self.mask_geometry()
+        ):
+            self.masked_images.move_to_end(path.name)
+            snapshot.append_scaled_texture(
+                mask_info[0],
+                Gsk.ScalingFilter.NEAREST,
+                Graphene.Rect().init(left, top, cover_width, scaled_height),
+            )
+            return
 
-        filter_type = cairo.FILTER_GOOD if distance < 0.5 else cairo.FILTER_NEAREST
-        self.draw_cover_surface(
-            cr,
-            surface,
-            image_width,
-            image_height,
+        tile_path = self.build_tile_path(
             left,
             top,
-            scaled_width + shear_offset,
-            scaled_height,
-            filter_type,
+            right,
+            bottom,
+            shear_offset,
         )
 
+        scale = max(cover_width / image_width, scaled_height / image_height)
+        draw_width = image_width * scale
+        draw_height = image_height * scale
+        draw_x = left + (cover_width - draw_width) / 2.0
+        draw_y = top + (scaled_height - draw_height) / 2.0
+        texture_bounds = Graphene.Rect().init(
+            draw_x,
+            draw_y,
+            draw_width,
+            draw_height,
+        )
+
+        snapshot.push_fill(tile_path, Gsk.FillRule.WINDING)
+        snapshot.append_scaled_texture(
+            texture,
+            Gsk.ScalingFilter.LINEAR if distance < 0.5 else Gsk.ScalingFilter.NEAREST,
+            texture_bounds,
+        )
+        snapshot.pop()
+
         if selected:
-            cr.reset_clip()
-            cr.set_source_rgba(
-                self.border_color.red,
-                self.border_color.green,
-                self.border_color.blue,
-                1.0,
+            snapshot.append_stroke(
+                tile_path,
+                self.selection_stroke,
+                self.border_color,
             )
-            cr.set_line_width(4.0)
-            cr.move_to(left + shear_offset, top)
-            cr.line_to(right + shear_offset, top)
-            cr.line_to(right, bottom)
-            cr.line_to(left, bottom)
-            cr.close_path()
-            cr.stroke()
 
-        cr.restore()
-
-    def draw(self, _area, cr, width, height):
+    def draw(self, snapshot, width, height):
         if not self.wallpapers:
             return
 
@@ -725,7 +858,7 @@ class WallpaperPicker:
                 continue
 
             self.draw_tile(
-                cr,
+                snapshot,
                 path,
                 x,
                 self.panel_y,
@@ -769,6 +902,19 @@ class WallpaperPicker:
                     continue
                 requested.add(wall.name)
                 self.request_image_load(wall)
+
+        self.visible_image_names = requested
+
+        # Cancel queued work that is no longer near the viewport.
+        for name, future in list(self.image_loads.items()):
+            if name not in requested and future.cancel():
+                self.image_loads.pop(name, None)
+        for name, (future, _geometry) in list(self.mask_loads.items()):
+            if name not in requested and future.cancel():
+                self.mask_loads.pop(name, None)
+
+        for name in requested:
+            self.request_mask_load(name)
 
         self.trim_image_cache(requested)
 
@@ -1013,7 +1159,7 @@ class WallpaperPicker:
         self.last_animation_frame_time = None
 
         self.shutting_down = True
-
+        self.image_load_executor.shutdown(wait=False, cancel_futures=True)
         self.app.quit()
 
     def on_close_request(self, _window):

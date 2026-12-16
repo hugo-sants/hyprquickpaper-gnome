@@ -102,7 +102,7 @@ if [[ -z "$wallpaper_shortcut" ]]; then
 fi
 
 script_path="$INSTALL_DIR/app.py"
-command="env GSK_RENDERER=cairo $script_path"
+command="$script_path"
 base="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
 existing="$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings)"
 new_keybindings_value="["
@@ -151,7 +151,7 @@ echo "Test the selector using the configured shortcut:"
 echo "  $wallpaper_shortcut"
 echo
 echo "Or run it directly:"
-echo "  GSK_RENDERER=cairo $INSTALL_DIR/app.py"
+echo "  $INSTALL_DIR/app.py"
 echo
 echo "Or, explicitly on Wayland:"
-echo "  GDK_BACKEND=wayland GSK_RENDERER=cairo $INSTALL_DIR/app.py"
+echo "  GDK_BACKEND=wayland $INSTALL_DIR/app.py"

@@ -11,7 +11,7 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Supports large wallpaper collections
 - Generates and updates thumbnail cache in the background
 - Loads only the thumbnails needed by the visible carousel
-- Renders the carousel directly with Cairo through GTK DrawingArea
+- Renders the carousel with GTK GSK snapshots and persistent GdkTexture objects
 - Filename search with case- and accent-insensitive matching
 - Visual color filtering
 - Mouse selection and navigation
@@ -39,7 +39,7 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 ## Requirements
 
 - Python 3
-- GTK 4
+- GTK 4.14 or newer
 - PyGObject
 - Pycairo
 - GdkPixbuf
@@ -160,9 +160,11 @@ The Back button closes the search and restores the filter interface.
 
 ## Performance Architecture
 
-The carousel uses a GTK DrawingArea with direct Cairo drawing. Cached thumbnails are decoded once and converted into Cairo image surfaces when they enter the visible/preload range, then reused for every animation frame. A small LRU cache keeps memory bounded; there is no per-frame image decoding, texture creation, worker pool, missing-image registry, or custom GSK renderer. Thumbnail generation and dominant-color metadata updates run in a separate background process.
+The carousel is rendered through a custom GTK widget using GtkSnapshot and GSK. Wallpaper thumbnails are loaded as immutable GdkTexture objects on a bounded worker pool, retained in an LRU cache, and reused across animation frames. Static, unselected-card parallelogram masks are pre-rendered into reusable textures; only cards whose dimensions are actively changing require a dynamic GSK path clip. The selected GTK renderer composes the scene. The application does not force a renderer, allowing GTK to select the default available backend or letting the user compare supported backends with the GSK_RENDERER environment variable.
 
-Animation is capped at 60 FPS by default to avoid rendering more frames than needed for a smooth interface. Set `max_fps` to `0` in `config.json` to follow the display refresh rate.
+Texture decoding, static-mask generation, and file I/O run outside the GTK main thread. GTK widget updates and snapshot creation remain on the main thread. The combined texture cache is bounded by both image count and an estimated 80 MiB pixel budget. Thumbnail generation and dominant-color metadata updates continue to run in a separate background process.
+
+Animation follows the display frame clock by default. Set max_fps in config.json to a positive value only when an explicit frame-rate cap is desired; 0 follows the display refresh rate.
 
 ## Color Filter
 
