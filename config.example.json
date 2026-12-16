@@ -1,7 +1,14 @@
 {
-    "wallpaper_path": "",
-    "cache_path": "",
-    "number_of_pictures": 7,
     "border_color": "#4B4B50",
-    "max_fps": 60
+    "cache_path": "",
+    "filter_opacity": 80.0,
+    "horizontal_scale": 1.6,
+    "max_fps": 0,
+    "number_of_pictures": 7,
+    "panel_height": 500.0,
+    "settings_opacity": 100,
+    "shear": 0.3,
+    "spacing": 4.0,
+    "vertical_scale": 1.1,
+    "wallpaper_path": ""
 }

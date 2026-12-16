@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 INSTALL_DIR="$HOME/.local/share/hyprquickpaper-gnome"
@@ -38,11 +38,12 @@ echo "Press Enter to use the default: $default_wallpaper_dir"
 echo
 
 read -r -p "Wallpaper directory [$default_wallpaper_dir]: " wallpaper_dir
-
-wallpaper_dir="${wallpaper_dir:-$default_wallpaper_dir}"
+if [[ -z "$wallpaper_dir" ]]; then
+    wallpaper_dir="$default_wallpaper_dir"
+fi
 
 if [[ "$wallpaper_dir" == "~/"* ]]; then
-    wallpaper_dir="$HOME/${wallpaper_dir#~/}"
+    wallpaper_dir="$HOME/$(printf '%s' "$wallpaper_dir" | cut -c3-)"
 elif [[ "$wallpaper_dir" != /* ]]; then
     wallpaper_dir="$PROJECT_DIR/$wallpaper_dir"
 fi
@@ -61,37 +62,34 @@ cp -r "$PROJECT_DIR/ui" "$INSTALL_DIR/"
 
 CONFIG_EXAMPLE="$INSTALL_DIR/config.example.json"
 
-python3 - "$CONFIG_EXAMPLE" "$CONFIG_FILE" "$wallpaper_dir" "$CACHE_DIR" <<'PY'
+# Fill missing values from project defaults while preserving installed preferences.
+python3 - "$CONFIG_EXAMPLE" "$CONFIG_FILE" "$wallpaper_dir" "$CACHE_DIR" "$PROJECT_DIR/config.json" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-example, output, wallpaper_dir, cache_dir = sys.argv[1:]
+example, output, wallpaper_dir, cache_dir, project_config = sys.argv[1:]
+config = json.loads(Path(example).read_text(encoding="utf-8"))
 
-config = json.loads(
-    Path(example).read_text(
-        encoding="utf-8"
-    )
-)
+project_config = Path(project_config)
+if project_config.exists():
+    config.update(json.loads(project_config.read_text(encoding="utf-8")))
 
-config["wallpaper_path"] = str(
-    Path(wallpaper_dir).expanduser().resolve()
-)
+output = Path(output)
+if output.exists():
+    config.update(json.loads(output.read_text(encoding="utf-8")))
 
-config["cache_path"] = str(
-    Path(cache_dir).expanduser().resolve()
-)
-
-Path(output).write_text(
-    json.dumps(config, indent=4) + "\n",
-    encoding="utf-8",
-)
+config["wallpaper_path"] = str(Path(wallpaper_dir).expanduser().resolve())
+config["cache_path"] = str(Path(cache_dir).expanduser().resolve())
+output.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
 PY
 
 chmod +x "$INSTALL_DIR/app.py"
 
-# Configure a GNOME custom shortcut without replacing existing custom shortcuts.
+echo "Preparing wallpaper thumbnails..."
+bash "$INSTALL_DIR/scripts/cache.sh" "$INSTALL_DIR"
 
+# Reuse the existing HyprQuickPaper shortcut and remove duplicate registrations.
 default_shortcut="<Super>w"
 
 echo
@@ -99,46 +97,47 @@ echo "Choose the GNOME shortcut that should open HyprQuickPaper GNOME."
 echo "Use GNOME accelerator syntax, for example: <Super>w or <Super><Alt>w"
 
 read -r -p "Shortcut [$default_shortcut]: " wallpaper_shortcut
-
-wallpaper_shortcut="${wallpaper_shortcut:-$default_shortcut}"
+if [[ -z "$wallpaper_shortcut" ]]; then
+    wallpaper_shortcut="$default_shortcut"
+fi
 
 script_path="$INSTALL_DIR/app.py"
 command="env GSK_RENDERER=cairo $script_path"
 base="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
-
 existing="$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings)"
+new_keybindings_value="["
+separator=""
+shortcut_path=""
 
-index=0
+while IFS= read -r path; do
+    [[ -z "$path" ]] && continue
+    key="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path"
+    name="$(gsettings get "$key" name 2>/dev/null || true)"
+    configured_command="$(gsettings get "$key" command 2>/dev/null || true)"
 
-while [[ "$existing" == *"${base}custom${index}/"* ]]; do
-    index=$((index + 1))
-done
+    if [[ "$name" == "'HyprQuickPaper GNOME'" || "$configured_command" == *"$INSTALL_DIR/app.py"* ]]; then
+        shortcut_path="$path"
+    else
+        new_keybindings_value+="$separator'$path'"
+        separator=", "
+    fi
+done < <(grep -oE "'/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom[0-9]+/'" <<< "$existing" | tr -d "'")
 
-shortcut_path="${base}custom${index}/"
-
-if [[ "$existing" == "@as []" ]]; then
-    new_keybindings="['$shortcut_path']"
-else
-    new_keybindings="${existing%]}"
-    new_keybindings+=", '$shortcut_path']"
+if [[ -z "$shortcut_path" ]]; then
+    index=0
+    while [[ "$existing" == *"custom$index/"* ]]; do
+        index=$((index + 1))
+    done
+    shortcut_path="$base"custom"$index/"
 fi
 
-gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$new_keybindings"
+new_keybindings_value+="$separator'$shortcut_path']"
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$new_keybindings_value"
 
-gsettings set \
-    "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${shortcut_path}" \
-    name \
-    "HyprQuickPaper GNOME"
-
-gsettings set \
-    "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${shortcut_path}" \
-    command \
-    "$command"
-
-gsettings set \
-    "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${shortcut_path}" \
-    binding \
-    "$wallpaper_shortcut"
+key="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$shortcut_path"
+gsettings set "$key" name "HyprQuickPaper GNOME"
+gsettings set "$key" command "$command"
+gsettings set "$key" binding "$wallpaper_shortcut"
 
 echo "GNOME shortcut configured: $wallpaper_shortcut"
 echo

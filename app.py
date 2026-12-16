@@ -116,7 +116,7 @@ class WallpaperPicker:
         self.images = OrderedDict()
         self.image_cache_bytes = 0
         self.image_cache_limit = 80 * 1024 * 1024
-        self.max_fps = max(0, min(240, int(self.config.get("max_fps", 60))))
+        self.max_fps = max(0, min(240, int(self.config.get("max_fps", 0))))
         self.shutting_down = False
         self.cache_process = None
         self.cache_poll_source = None
