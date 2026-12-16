@@ -11,7 +11,8 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Supports large wallpaper collections
 - Generates and updates thumbnail cache in the background
 - Loads only the thumbnails needed by the visible carousel
-- Filename search
+- Renders the carousel directly with Cairo through GTK DrawingArea
+- Filename search with case- and accent-insensitive matching
 - Visual color filtering
 - Mouse selection and navigation
 - GNOME keyboard shortcut integration
@@ -156,6 +157,12 @@ Search results remain active until the Back button is used.
 Pressing `Esc` leaves the search field while keeping the current results visible.
 
 The Back button closes the search and restores the filter interface.
+
+## Performance Architecture
+
+The carousel uses a GTK DrawingArea with direct Cairo drawing. Cached thumbnails are decoded once and converted into Cairo image surfaces when they enter the visible/preload range, then reused for every animation frame. A small LRU cache keeps memory bounded; there is no per-frame image decoding, texture creation, worker pool, missing-image registry, or custom GSK renderer. Thumbnail generation and dominant-color metadata updates run in a separate background process.
+
+Animation is capped at 60 FPS by default to avoid rendering more frames than needed for a smooth interface. Set `max_fps` to `0` in `config.json` to follow the display refresh rate.
 
 ## Color Filter
 

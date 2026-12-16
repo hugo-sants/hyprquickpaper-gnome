@@ -13,7 +13,8 @@ from gi.repository import GdkPixbuf
 from cache.metadata import MetadataStore
 
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
+THUMBNAIL_WIDTH = 1000
 THUMBNAIL_HEIGHT = 500
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
@@ -51,7 +52,7 @@ class CacheManager:
         try:
             for _attempt in range(2):
                 source_stat = source.stat()
-                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(source), -1, THUMBNAIL_HEIGHT, True)
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(source), THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, True)
                 pixbuf = pixbuf.apply_embedded_orientation()
 
                 if not self.source_is_unchanged(source, source_stat):
@@ -112,24 +113,24 @@ class CacheManager:
             wallpapers = self.get_wallpapers()
             self.metadata.load()
             current_names = [wallpaper.name for wallpaper in wallpapers]
-            usable_wallpapers = []
+            metadata_updates = []
 
             for wallpaper in wallpapers:
                 thumbnail = self.cache_path / wallpaper.name
 
-                if not self.is_thumbnail_current(wallpaper, thumbnail):
-                    if not self.generate_thumbnail(wallpaper, thumbnail):
-                        self.metadata.data.pop(wallpaper.name, None)
-                        continue
+                if self.is_thumbnail_current(wallpaper, thumbnail):
+                    continue
 
-                usable_wallpapers.append(wallpaper)
+                if not self.generate_thumbnail(wallpaper, thumbnail):
+                    self.metadata.data.pop(wallpaper.name, None)
+                    continue
 
-            for wallpaper in usable_wallpapers:
+                metadata_updates.append(wallpaper)
+
+            for wallpaper in metadata_updates:
                 thumbnail = self.cache_path / wallpaper.name
-
                 if not self.metadata.update_from_thumbnail(wallpaper, thumbnail, CACHE_VERSION):
-                    if not self.is_thumbnail_current(wallpaper, thumbnail):
-                        self.metadata.data.pop(wallpaper.name, None)
+                    self.metadata.data.pop(wallpaper.name, None)
 
             self.metadata.remove_missing(current_names)
             self.metadata.save()
@@ -143,6 +144,12 @@ def main():
 
     app_dir = Path(sys.argv[1]).expanduser().resolve()
     config_path = app_dir / "config.json"
+
+    # Keep background cache work from competing with the interactive GTK process.
+    try:
+        os.nice(10)
+    except OSError:
+        pass
 
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))

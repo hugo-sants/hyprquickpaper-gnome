@@ -1,4 +1,10 @@
 from pathlib import Path
+import unicodedata
+
+
+def normalize_search_text(value):
+    normalized = unicodedata.normalize("NFKD", value.casefold().strip())
+    return "".join(char for char in normalized if not unicodedata.combining(char))
 
 
 class WallpaperRepository:
@@ -41,7 +47,7 @@ class WallpaperRepository:
         ]
 
     def filter_by_name(self, query):
-        query = query.casefold().strip()
+        query = normalize_search_text(query)
 
         if not query:
             return self.get_all()
@@ -49,7 +55,7 @@ class WallpaperRepository:
         return [
             path
             for path in self.wallpapers
-            if query in path.name.casefold()
+            if query in normalize_search_text(path.name)
         ]
 
     def get_available_colors(self):

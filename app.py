@@ -2,13 +2,16 @@
 
 import json
 import math
+import os
 import signal
 import subprocess
 import sys
+import warnings
 from collections import OrderedDict
 from pathlib import Path
 
-import warnings
+# The carousel is rendered by Cairo; avoid initializing the GL renderer.
+os.environ["GSK_RENDERER"] = "cairo"
 
 warnings.filterwarnings(
     "ignore",
@@ -101,6 +104,7 @@ class WallpaperPicker:
         self.content_x = 0.0
         self.target_x = 0.0
         self.animation_source = None
+        self.last_animation_frame_time = None
 
         self.drag_start_x = None
         self.drag_start_content_x = 0.0
@@ -110,8 +114,10 @@ class WallpaperPicker:
         self.press_y = None
 
         self.images = OrderedDict()
-        self.image_load_pending = set()
-        self.failed_images = set()
+        self.image_cache_bytes = 0
+        self.image_cache_limit = 80 * 1024 * 1024
+        self.max_fps = max(0, min(240, int(self.config.get("max_fps", 60))))
+        self.shutting_down = False
         self.cache_process = None
         self.cache_poll_source = None
         self.cache_restart_requested = False
@@ -121,7 +127,9 @@ class WallpaperPicker:
         self.area.set_focusable(True)
         self.area.set_hexpand(True)
         self.area.set_vexpand(True)
+        self.area.set_size_request(1, 1)
         self.area.set_draw_func(self.draw)
+        self.area.connect("resize", self.on_resize)
 
         self.color_filter = ColorFilter(self.apply_color_filter, self.apply_search_filter, self.on_search_key, self.show_settings)
 
@@ -164,7 +172,6 @@ class WallpaperPicker:
             self.config.get("settings_opacity", 95),
         )
 
-        self.area.connect("resize", self.on_resize)
         self.window.connect("close-request", self.on_close_request)
 
     @staticmethod
@@ -257,7 +264,12 @@ class WallpaperPicker:
         else:
             self.window.set_default_size(1920, window_height)
 
-        self.area.queue_draw()
+        width = self.area.get_width()
+        height = self.area.get_height()
+        if width > 0 and height > 0:
+            self.on_resize(self.area, width, height)
+        else:
+            self.area.queue_draw()
 
     @staticmethod
     def parse_color(value):
@@ -303,6 +315,8 @@ class WallpaperPicker:
 
         if self.wallpapers:
             self.ensure_visible(0)
+        else:
+            self.prepare_visible_images()
 
         self.area.queue_draw()
 
@@ -334,6 +348,8 @@ class WallpaperPicker:
 
         if self.wallpapers:
             self.ensure_visible(0)
+        else:
+            self.prepare_visible_images()
 
         self.area.queue_draw()
 
@@ -397,6 +413,7 @@ class WallpaperPicker:
         self.tile_width, self.step = self.panel_metrics(width)
         self.extra_width = self.tile_width * self.horizontal_expand
         self.margin = self.tile_width * 0.25
+        self.prepare_visible_images()
         self.area.queue_draw()
 
     def get_panel_geometry(self, width, height):
@@ -434,64 +451,80 @@ class WallpaperPicker:
                 self.content_x = self.selected_index * self.step
                 self.target_x = self.content_x
 
+        self.prepare_visible_images()
         self.area.queue_draw()
 
     def request_image_load(self, wall):
         name = wall.name
+
+        if name in self.images:
+            self.images.move_to_end(name)
+            return True
+
+        if self.shutting_down:
+            return False
+
         cache_path = self.cache_dir / name
-
-        if name in self.images or name in self.image_load_pending or name in self.failed_images or not cache_path.is_file():
-            return
-
-        self.image_load_pending.add(name)
-        GLib.idle_add(self.load_cached_image, wall)
-
-    def load_cached_image(self, wall):
-        name = wall.name
-        self.image_load_pending.discard(name)
-        cache_path = self.cache_dir / name
-
-        if not cache_path.is_file() or name in self.images:
-            return GLib.SOURCE_REMOVE
 
         try:
             initial_stat = cache_path.stat()
+            if initial_stat.st_size <= 0:
+                raise OSError("Thumbnail file is empty")
             pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
-            final_stat = cache_path.stat()
-
-            if (initial_stat.st_mtime_ns, initial_stat.st_size) != (final_stat.st_mtime_ns, final_stat.st_size):
-                self.image_load_pending.add(name)
-                GLib.idle_add(self.load_cached_image, wall)
-                return GLib.SOURCE_REMOVE
-
             width = pixbuf.get_width()
             height = pixbuf.get_height()
-
             surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
-            surface_cr = cairo.Context(surface)
-            Gdk.cairo_set_source_pixbuf(surface_cr, pixbuf, 0, 0)
-            surface_cr.paint()
-
-            self.images[name] = (surface, width, height, final_stat.st_mtime_ns, final_stat.st_size)
-            self.images.move_to_end(name)
-            self.trim_image_cache()
-            self.area.queue_draw()
+            surface_context = cairo.Context(surface)
+            Gdk.cairo_set_source_pixbuf(surface_context, pixbuf, 0, 0)
+            surface_context.paint()
+            surface_context = None
+            pixbuf = None
+            surface.flush()
+            final_stat = cache_path.stat()
+        except FileNotFoundError:
+            return False
         except Exception as exc:
-            self.failed_images.add(name)
             print(f"Failed to load thumbnail {cache_path}: {exc}", file=sys.stderr)
             try:
                 cache_path.unlink(missing_ok=True)
             except OSError:
                 pass
             self.start_cache_generation()
+            return False
 
-        return GLib.SOURCE_REMOVE
+        if (initial_stat.st_mtime_ns, initial_stat.st_size) != (final_stat.st_mtime_ns, final_stat.st_size):
+            return False
 
-    def trim_image_cache(self):
-        limit = max(16, self.count_visible + 8)
+        image_bytes = surface.get_stride() * height
+        self.images[name] = (
+            surface,
+            width,
+            height,
+            final_stat.st_mtime_ns,
+            final_stat.st_size,
+            image_bytes,
+        )
+        self.image_cache_bytes += image_bytes
+        self.images.move_to_end(name)
+        return True
 
-        while len(self.images) > limit:
-            self.images.popitem(last=False)
+    def remove_cached_image(self, name):
+        image_info = self.images.pop(name, None)
+        if image_info is not None:
+            self.image_cache_bytes = max(0, self.image_cache_bytes - image_info[5])
+
+    def trim_image_cache(self, protected_names=()):
+        protected_names = set(protected_names)
+        count_limit = max(12, self.count_visible * 2 + 8)
+
+        while self.images and (
+            len(self.images) > count_limit
+            or self.image_cache_bytes > self.image_cache_limit
+        ):
+            oldest = next((name for name in self.images if name not in protected_names), None)
+            if oldest is None:
+                break
+            self.remove_cached_image(oldest)
 
     def refresh_loaded_cache_entries(self):
         for name, image_info in list(self.images.items()):
@@ -502,7 +535,7 @@ class WallpaperPicker:
                 current_signature = None
 
             if current_signature != (image_info[3], image_info[4]):
-                self.images.pop(name, None)
+                self.remove_cached_image(name)
 
     def start_cache_generation(self):
         if self.cache_process is not None and self.cache_process.poll() is None:
@@ -531,12 +564,10 @@ class WallpaperPicker:
 
         return_code = self.cache_process.poll()
         if return_code is None:
-            self.area.queue_draw()
             return GLib.SOURCE_CONTINUE
 
         self.cache_process = None
         self.cache_poll_source = None
-
         if return_code != 0:
             print(f"Cache generation exited with status {return_code}", file=sys.stderr)
 
@@ -546,7 +577,7 @@ class WallpaperPicker:
         self.update_metadata()
         self.update_color_filter()
         self.refresh_loaded_cache_entries()
-        self.failed_images.clear()
+        self.prepare_visible_images()
 
         if self.active_color is not None:
             available_colors = self.repository.get_available_colors()
@@ -583,12 +614,138 @@ class WallpaperPicker:
 
         return tile_width, step
 
+    @staticmethod
+    def draw_cover_surface(cr, surface, surface_width, surface_height, x, y, width, height, filter_type):
+        if surface_width <= 0 or surface_height <= 0 or width <= 0 or height <= 0:
+            return
+
+        scale = max(width / surface_width, height / surface_height)
+        draw_width = surface_width * scale
+        draw_height = surface_height * scale
+        offset_x = x + (width - draw_width) / 2.0
+        offset_y = y + (height - draw_height) / 2.0
+
+        cr.save()
+        cr.rectangle(x, y, width, height)
+        cr.clip()
+        cr.translate(offset_x, offset_y)
+        cr.scale(scale, scale)
+        cr.set_source_surface(surface, 0, 0)
+        cr.get_source().set_filter(filter_type)
+        cr.paint()
+        cr.restore()
+
+    def draw_tile(self, cr, path, x, y, tile_width, tile_height, distance, selected):
+        image_info = self.images.get(path.name)
+        if image_info is None:
+            return
+
+        surface, image_width, image_height = image_info[:3]
+        center_x = tile_width / 2.0
+        center_y = tile_height / 2.0
+        selection_progress = max(0.0, 1.0 - distance)
+
+        scaled_width = tile_width * (1.0 + self.horizontal_expand * selection_progress)
+        scaled_height = tile_height * (1.0 + self.vertical_expand * selection_progress)
+        left = x + center_x - scaled_width / 2.0
+        top = y + center_y - scaled_height / 2.0
+        right = left + scaled_width
+        bottom = top + scaled_height
+        shear_offset = self.shear_abs * scaled_height
+        left -= shear_offset / 2.0
+        right -= shear_offset / 2.0
+
+        cr.save()
+        cr.move_to(left + shear_offset, top)
+        cr.line_to(right + shear_offset, top)
+        cr.line_to(right, bottom)
+        cr.line_to(left, bottom)
+        cr.close_path()
+        cr.clip()
+
+        filter_type = cairo.FILTER_GOOD if distance < 0.5 else cairo.FILTER_NEAREST
+        self.draw_cover_surface(
+            cr,
+            surface,
+            image_width,
+            image_height,
+            left,
+            top,
+            scaled_width + shear_offset,
+            scaled_height,
+            filter_type,
+        )
+
+        if selected:
+            cr.reset_clip()
+            cr.set_source_rgba(
+                self.border_color.red,
+                self.border_color.green,
+                self.border_color.blue,
+                1.0,
+            )
+            cr.set_line_width(4.0)
+            cr.move_to(left + shear_offset, top)
+            cr.line_to(right + shear_offset, top)
+            cr.line_to(right, bottom)
+            cr.line_to(left, bottom)
+            cr.close_path()
+            cr.stroke()
+
+        cr.restore()
+
+    def draw(self, _area, cr, width, height):
+        if not self.wallpapers:
+            return
+
+        if self.tile_width <= 0:
+            self.panel_y, self.panel_h = self.get_panel_geometry(width, height)
+            self.tile_width, self.step = self.panel_metrics(width)
+            self.extra_width = self.tile_width * self.horizontal_expand
+            self.margin = self.tile_width * 0.25
+
+        visible_range = self.count_visible // 2 + 2
+        center = int(math.floor(self.visual_selection))
+        start = center - visible_range
+        end = center + visible_range + 1
+        wallpaper_count = len(self.wallpapers)
+        visual_center = round(self.visual_selection)
+        extra_width_half = self.extra_width / 2.0
+
+        for index in range(start, end):
+            path = self.wallpapers[index % wallpaper_count]
+            x = index * self.step - self.content_x
+
+            if index < visual_center:
+                x -= extra_width_half
+            elif index > visual_center:
+                x += extra_width_half
+
+            if x > width + self.margin or x + self.tile_width < -self.margin:
+                continue
+
+            self.draw_tile(
+                cr,
+                path,
+                x,
+                self.panel_y,
+                self.tile_width,
+                self.panel_h,
+                abs(index - self.visual_selection),
+                index == visual_center,
+            )
+
     def start_animation(self):
         if self.animation_source is None:
+            frame_clock = self.area.get_frame_clock()
+            self.last_animation_frame_time = (
+                frame_clock.get_frame_time() if frame_clock is not None else None
+            )
             self.animation_source = self.area.add_tick_callback(self.animate)
 
     def set_target_scroll(self, value, animate=True):
         self.target_x = float(value)
+        self.prepare_visible_images()
 
         if not animate:
             self.content_x = self.target_x
@@ -597,7 +754,47 @@ class WallpaperPicker:
 
         self.start_animation()
 
-    def animate(self, widget, _frame_clock):
+    def prepare_visible_images(self):
+        if not self.wallpapers or self.shutting_down:
+            return
+
+        visible_range = self.count_visible // 2 + 2
+        centers = (int(round(self.target_selection)), int(math.floor(self.visual_selection)))
+        requested = set()
+
+        for center in centers:
+            for index in range(center - visible_range, center + visible_range + 1):
+                wall = self.wallpapers[index % len(self.wallpapers)]
+                if wall.name in requested:
+                    continue
+                requested.add(wall.name)
+                self.request_image_load(wall)
+
+        self.trim_image_cache(requested)
+
+    def animate(self, widget, frame_clock):
+        frame_time = frame_clock.get_frame_time()
+
+        if self.last_animation_frame_time is None:
+            self.last_animation_frame_time = frame_time
+            return True
+
+        delta_seconds = max(
+            0.0,
+            (frame_time - self.last_animation_frame_time) / 1_000_000.0,
+        )
+
+        if self.max_fps:
+            minimum_interval = 1.0 / self.max_fps
+            if delta_seconds < minimum_interval:
+                return True
+
+        self.last_animation_frame_time = frame_time
+
+        # Preserve the existing easing at 60 FPS while making it time-based.
+        scroll_progress = 1.0 - (1.0 - 0.15) ** (delta_seconds * 60.0)
+        selection_progress = 1.0 - (1.0 - 0.22) ** (delta_seconds * 60.0)
+
         scroll_delta = self.target_x - self.content_x
         selection_delta = self.target_selection - self.visual_selection
 
@@ -607,17 +804,18 @@ class WallpaperPicker:
         if scroll_done:
             self.content_x = self.target_x
         else:
-            self.content_x += scroll_delta * 0.15
+            self.content_x += scroll_delta * scroll_progress
 
         if selection_done:
             self.visual_selection = self.target_selection
         else:
-            self.visual_selection += selection_delta * 0.22
+            self.visual_selection += selection_delta * selection_progress
 
         widget.queue_draw()
 
         if scroll_done and selection_done:
             self.animation_source = None
+            self.last_animation_frame_time = None
             self.normalize_visual_position()
             return False
 
@@ -807,145 +1005,14 @@ class WallpaperPicker:
 
         return True
 
-    @staticmethod
-    def draw_cover_surface(cr, surface, pw, ph, x, y, width, height, filter_type):
-        if pw <= 0 or ph <= 0 or width <= 0 or height <= 0:
-            return
-
-        scale = max(width / pw, height / ph)
-        dw = pw * scale
-        dh = ph * scale
-
-        ox = x + (width - dw) / 2.0
-        oy = y + (height - dh) / 2.0
-
-        cr.save()
-        cr.rectangle(x, y, width, height)
-        cr.clip()
-        cr.translate(ox, oy)
-        cr.scale(scale, scale)
-        cr.set_source_surface(surface, 0, 0)
-        cr.get_source().set_filter(filter_type)
-        cr.paint()
-        cr.restore()
-
-    def draw_tile(self, cr, path, x, y, tile_width, tile_height, distance, index, selected):
-        cr.save()
-
-        center_x = tile_width / 2.0
-        center_y = tile_height / 2.0
-        selection_progress = max(0.0, 1.0 - distance)
-
-        scaled_width = tile_width * (1.0 + self.horizontal_expand * selection_progress)
-        scaled_height = tile_height * (1.0 + self.vertical_expand * selection_progress)
-
-        left = x + center_x - scaled_width / 2.0
-        top = y + center_y - scaled_height / 2.0
-        right = left + scaled_width
-        bottom = top + scaled_height
-
-        shear_offset = self.shear_abs * scaled_height
-        left -= shear_offset / 2.0
-        right -= shear_offset / 2.0
-
-        cr.new_path()
-        cr.move_to(left + shear_offset, top)
-        cr.line_to(right + shear_offset, top)
-        cr.line_to(right, bottom)
-        cr.line_to(left, bottom)
-        cr.close_path()
-        cr.clip()
-
-        image_info = self.images.get(path.name)
-
-        if image_info is None:
-            self.request_image_load(path)
-        else:
-            self.images.move_to_end(path.name)
-
-        if image_info is not None:
-            filter_type = cairo.FILTER_GOOD if distance < 0.5 else cairo.FILTER_NEAREST
-
-            self.draw_cover_surface(
-                cr,
-                image_info[0],
-                image_info[1],
-                image_info[2],
-                left,
-                top,
-                scaled_width + shear_offset,
-                scaled_height,
-                filter_type,
-            )
-
-        if selected and image_info is not None:
-            cr.reset_clip()
-
-            cr.set_source_rgba(self.border_color.red, self.border_color.green, self.border_color.blue, 1.0)
-            cr.set_line_width(4.0)
-
-            cr.new_path()
-            cr.move_to(left + shear_offset, top)
-            cr.line_to(right + shear_offset, top)
-            cr.line_to(right, bottom)
-            cr.line_to(left, bottom)
-            cr.close_path()
-            cr.stroke()
-
-        cr.restore()
-
-    def draw(self, _area, cr, width, height):
-        if not self.wallpapers:
-            return
-
-        if self.tile_width <= 0:
-            self.panel_y, self.panel_h = self.get_panel_geometry(width, height)
-            self.tile_width, self.step = self.panel_metrics(width)
-            self.extra_width = self.tile_width * self.horizontal_expand
-            self.margin = self.tile_width * 0.25
-
-        visible_range = self.count_visible // 2 + 2
-        center = int(math.floor(self.visual_selection))
-        start = center - visible_range
-        end = center + visible_range + 1
-        wallpaper_count = len(self.wallpapers)
-        visual_center = round(self.visual_selection)
-        extra_width_half = self.extra_width / 2.0
-
-        for index in range(start, end):
-            real_index = index % wallpaper_count
-            path = self.wallpapers[real_index]
-            x = index * self.step - self.content_x
-
-            if index < visual_center:
-                x -= extra_width_half
-            elif index > visual_center:
-                x += extra_width_half
-
-            if x > width + self.margin:
-                continue
-
-            if x + self.tile_width < -self.margin:
-                continue
-
-            distance = abs(index - self.visual_selection)
-
-            self.draw_tile(
-                cr,
-                path,
-                x,
-                self.panel_y,
-                self.tile_width,
-                self.panel_h,
-                distance,
-                index,
-                index == visual_center,
-            )
-
     def quit(self):
         if self.animation_source:
             self.area.remove_tick_callback(self.animation_source)
             self.animation_source = None
+
+        self.last_animation_frame_time = None
+
+        self.shutting_down = True
 
         self.app.quit()
 
