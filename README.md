@@ -126,17 +126,17 @@ After installation, the shortcut can be changed from:
 
 #### Keyboard and Mouse Controls
 
-| Action | Default |
-| --- | --- |
-| Next | `J` / `Right Arrow` |
-| Previous | `K` / `Left Arrow` |
-| Jump forward | `D` |
-| Jump backward | `U` |
-| Apply | `Enter` / `Space` |
-| Exit | `Esc` |
-| Mouse selection | Click wallpaper |
-| Horizontal navigation | Mouse wheel |
-| Horizontal scrolling | Left mouse drag |
+| Action                | Default                 |
+| --------------------- | ----------------------- |
+| Next                  | `J` / `Right Arrow` |
+| Previous              | `K` / `Left Arrow`  |
+| Jump forward          | `D`                   |
+| Jump backward         | `U`                   |
+| Apply                 | `Enter` / `Space`   |
+| Exit                  | `Esc`                 |
+| Mouse selection       | Click wallpaper         |
+| Horizontal navigation | Mouse wheel             |
+| Horizontal scrolling  | Left mouse drag         |
 
 #### Search
 
@@ -144,27 +144,19 @@ The search interface allows wallpapers to be filtered by filename.
 
 Search results remain active until the Back button is used.
 
-| Action | Default |
-| --- | --- |
-| Next | `J` / `Right Arrow` |
-| Previous | `K` / `Left Arrow` |
-| Jump forward | `D` |
-| Jump backward | `U` |
-| Apply | `Enter` / `Space` |
-| Leave search field | `Esc` |
-| Close search | Back button |
+| Action             | Default                 |
+| ------------------ | ----------------------- |
+| Next               | `J` / `Right Arrow` |
+| Previous           | `K` / `Left Arrow`  |
+| Jump forward       | `D`                   |
+| Jump backward      | `U`                   |
+| Apply              | `Enter` / `Space`   |
+| Leave search field | `Esc`                 |
+| Close search       | Back button             |
 
 Pressing `Esc` leaves the search field while keeping the current results visible.
 
 The Back button closes the search and restores the filter interface.
-
-## Performance Architecture
-
-The carousel is rendered through a custom GTK widget using GtkSnapshot and GSK. Wallpaper thumbnails are loaded as immutable GdkTexture objects on a bounded worker pool, retained in an LRU cache, and reused across animation frames. Static, unselected-card parallelogram masks are pre-rendered into reusable textures; only cards whose dimensions are actively changing require a dynamic GSK path clip. The selected GTK renderer composes the scene. The application does not force a renderer, allowing GTK to select the default available backend or letting the user compare supported backends with the GSK_RENDERER environment variable.
-
-Texture decoding, static-mask generation, and file I/O run outside the GTK main thread. GTK widget updates and snapshot creation remain on the main thread. The combined texture cache is bounded by both image count and an estimated 80 MiB pixel budget. Thumbnail generation and dominant-color metadata updates continue to run in a separate background process.
-
-Animation follows the display frame clock by default. Set max_fps in config.json to a positive value only when an explicit frame-rate cap is desired; 0 follows the display refresh rate.
 
 ## Color Filter
 
