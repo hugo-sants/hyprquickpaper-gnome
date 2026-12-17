@@ -9,7 +9,10 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Fast keyboard-optimized wallpaper navigation
 - Selected wallpaper remains highlighted while other wallpapers stay visible
 - Supports large wallpaper collections
-- Filename search
+- Generates and updates thumbnail cache in the background
+- Loads only the thumbnails needed by the visible carousel
+- Renders the carousel with GTK GSK snapshots and persistent GdkTexture objects
+- Filename search with case- and accent-insensitive matching
 - Visual color filtering
 - Mouse selection and navigation
 - GNOME keyboard shortcut integration
@@ -36,11 +39,10 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 ## Requirements
 
 - Python 3
-- GTK 4
+- GTK 4.14 or newer
 - PyGObject
 - Pycairo
-- `jq`
-- ImageMagick
+- GdkPixbuf
 - GNOME `gsettings`
 
 #### Fedora
@@ -51,8 +53,7 @@ sudo dnf install \
     python3-gobject \
     python3-cairo \
     glib2 \
-    jq \
-    ImageMagick
+    gdk-pixbuf2
 ```
 
 #### Ubuntu / Debian
@@ -66,8 +67,7 @@ sudo apt install \
     python3-gi-cairo \
     gir1.2-gtk-4.0 \
     libglib2.0-bin \
-    jq \
-    imagemagick
+    gir1.2-gdkpixbuf-2.0
 ```
 
 #### Arch Linux
@@ -78,8 +78,7 @@ sudo pacman -S \
     python-gobject \
     python-cairo \
     glib2 \
-    jq \
-    imagemagick
+    gdk-pixbuf2
 ```
 
 Other distributions may require equivalent packages, including GdkPixbuf and GTK 4 introspection data.
@@ -127,17 +126,17 @@ After installation, the shortcut can be changed from:
 
 #### Keyboard and Mouse Controls
 
-| Action | Default |
-| --- | --- |
-| Next | `J` / `Right Arrow` |
-| Previous | `K` / `Left Arrow` |
-| Jump forward | `D` |
-| Jump backward | `U` |
-| Apply | `Enter` / `Space` |
-| Exit | `Esc` |
-| Mouse selection | Click wallpaper |
-| Horizontal navigation | Mouse wheel |
-| Horizontal scrolling | Left mouse drag |
+| Action                | Default                 |
+| --------------------- | ----------------------- |
+| Next                  | `J` / `Right Arrow` |
+| Previous              | `K` / `Left Arrow`  |
+| Jump forward          | `D`                   |
+| Jump backward         | `U`                   |
+| Apply                 | `Enter` / `Space`   |
+| Exit                  | `Esc`                 |
+| Mouse selection       | Click wallpaper         |
+| Horizontal navigation | Mouse wheel             |
+| Horizontal scrolling  | Left mouse drag         |
 
 #### Search
 
@@ -145,15 +144,15 @@ The search interface allows wallpapers to be filtered by filename.
 
 Search results remain active until the Back button is used.
 
-| Action | Default |
-| --- | --- |
-| Next | `J` / `Right Arrow` |
-| Previous | `K` / `Left Arrow` |
-| Jump forward | `D` |
-| Jump backward | `U` |
-| Apply | `Enter` / `Space` |
-| Leave search field | `Esc` |
-| Close search | Back button |
+| Action             | Default                 |
+| ------------------ | ----------------------- |
+| Next               | `J` / `Right Arrow` |
+| Previous           | `K` / `Left Arrow`  |
+| Jump forward       | `D`                   |
+| Jump backward      | `U`                   |
+| Apply              | `Enter` / `Space`   |
+| Leave search field | `Esc`                 |
+| Close search       | Back button             |
 
 Pressing `Esc` leaves the search field while keeping the current results visible.
 

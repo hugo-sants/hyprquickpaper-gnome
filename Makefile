@@ -10,4 +10,4 @@ cache:
 	bash ./scripts/cache.sh $(CURDIR)
 
 run:
-	GSK_RENDERER=gl python3 app.py
+	python3 app.py
