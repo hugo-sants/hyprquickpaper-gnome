@@ -27,6 +27,9 @@ class ColorSwatch(Gtk.DrawingArea):
 
         self.color_group = color_group
         self.selected = False
+        self._rgba = Gdk.RGBA()
+        if not self._rgba.parse(COLOR_VALUES.get(self.color_group, "#9E9E9E")):
+            self._rgba.parse("#9E9E9E")
 
         self.set_content_width(32)
         self.set_content_height(32)
@@ -45,15 +48,7 @@ class ColorSwatch(Gtk.DrawingArea):
         self.queue_draw()
 
     def draw(self, _area, cr, width, height):
-        color = Gdk.RGBA()
-
-        if not color.parse(
-            COLOR_VALUES.get(
-                self.color_group,
-                "#9E9E9E",
-            )
-        ):
-            color.parse("#9E9E9E")
+        color = self._rgba
 
         radius = 8.0
         inset = 2.0
@@ -172,11 +167,17 @@ class ColorFilter(Gtk.Box):
         self.search_entry = None
         self.search_source = None
         self.search_mode = False
+        self._normal_ready = False
+        self._settings_container = None
+        self._all_container = None
+        self._search_container = None
+        self._css_provider = None
 
         self.install_css()
 
     def install_css(self):
         provider = Gtk.CssProvider()
+        self._css_provider = provider
 
         css_path = (
             Path(__file__).resolve().parent
@@ -192,24 +193,41 @@ class ColorFilter(Gtk.Box):
         )
 
     def set_colors(self, colors):
-        self.current_colors = list(colors)
-
+        colors = list(colors)
+        old_colors = self.current_colors
+        self.current_colors = colors
         if self.search_mode:
             return
-
-        while child := self.get_first_child():
-            self.remove(child)
-
-        self.buttons.clear()
-        self.swatches.clear()
-
-        self.add_settings_button()
-        self.add_all_button()
-
-        for color in self.current_colors:
-            self.add_color_button(color)
-
-        self.add_search_button()
+        if self._normal_ready and colors == old_colors:
+            return
+        if not self._normal_ready:
+            while child := self.get_first_child():
+                self.remove(child)
+            self.buttons.clear()
+            self.swatches.clear()
+            self.add_settings_button()
+            self.add_all_button()
+            for color in colors:
+                self.add_color_button(color)
+            self.add_search_button()
+            self._normal_ready = True
+        else:
+            for color in old_colors:
+                if color not in colors:
+                    button = self.buttons.pop(color)
+                    self.remove(button.get_parent())
+                    self.swatches.pop(color, None)
+            for color in colors:
+                if color not in self.buttons:
+                    self.add_color_button(color)
+            previous = self._all_container
+            for color in colors:
+                container = self.buttons[color].get_parent()
+                if container.get_prev_sibling() is not previous:
+                    self.reorder_child_after(container, previous)
+                previous = container
+            if self._search_container.get_prev_sibling() is not previous:
+                self.reorder_child_after(self._search_container, previous)
         self.set_active(self.active_color)
 
     def add_settings_button(self):
@@ -229,6 +247,7 @@ class ColorFilter(Gtk.Box):
         button.set_child(Gtk.Image.new_from_icon_name("settings-symbolic"))
         button.connect("clicked", self.on_settings_clicked)
 
+        self._settings_container = container
         container.append(button)
         self.append(container)
 
@@ -264,6 +283,7 @@ class ColorFilter(Gtk.Box):
         self.append(container)
 
         self.buttons[None] = button
+        self._all_container = container
 
     def add_color_button(self, color_group):
         container = Gtk.Box()
@@ -326,6 +346,7 @@ class ColorFilter(Gtk.Box):
             self.open_search,
         )
 
+        self._search_container = container
         container.append(button)
         self.append(container)
 
@@ -334,6 +355,10 @@ class ColorFilter(Gtk.Box):
             return
 
         self.search_mode = True
+        self._normal_ready = False
+        self._settings_container = None
+        self._all_container = None
+        self._search_container = None
 
         while child := self.get_first_child():
             self.remove(child)
@@ -401,11 +426,7 @@ class ColorFilter(Gtk.Box):
         if not self.search_mode:
             return
 
-        if self.search_source is not None:
-            GLib.source_remove(
-                self.search_source
-            )
-            self.search_source = None
+        self.cancel_search()
 
         self.search_mode = False
         self.search_entry = None
@@ -415,12 +436,13 @@ class ColorFilter(Gtk.Box):
         self.on_search_changed("")
         self.set_active(self.active_color)
 
-    def on_search_entry_changed(self, entry):
+    def cancel_search(self):
         if self.search_source is not None:
-            GLib.source_remove(
-                self.search_source
-            )
+            GLib.source_remove(self.search_source)
+            self.search_source = None
 
+    def on_search_entry_changed(self, entry):
+        self.cancel_search()
         query = entry.get_text()
 
         self.search_source = GLib.timeout_add(
@@ -435,6 +457,7 @@ class ColorFilter(Gtk.Box):
         return False
 
     def on_search_activate(self, entry):
+        self.cancel_search()
         self.on_search_changed(
             entry.get_text()
         )
