@@ -10,7 +10,7 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Selected wallpaper remains highlighted while other wallpapers stay visible
 - Supports large wallpaper collections
 - Generates and updates thumbnail cache in the background
-- Loads only the thumbnails needed by the visible carousel
+- Keeps small collections ready and prefetches nearby thumbnails in both directions
 - Renders the carousel with GTK GSK snapshots and persistent GdkTexture objects
 - Filename search with case- and accent-insensitive matching
 - Visual color filtering
