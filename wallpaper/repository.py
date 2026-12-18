@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import subprocess
 import unicodedata
 
@@ -61,10 +62,10 @@ def discover_wallpapers(image_dir, video_dir=None):
 
     for directory, extensions in directories:
         try:
-            sources.extend(
-                path for path in directory.iterdir()
-                if path.is_file() and path.suffix.lower() in extensions
-            )
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if Path(entry.name).suffix.lower() in extensions and entry.is_file():
+                        sources.append(Path(entry.path))
         except OSError:
             continue
 
@@ -77,12 +78,38 @@ class WallpaperRepository:
         self.video_dir = Path(video_dir).expanduser() if video_dir is not None else None
         self.wallpapers = []
         self.metadata = {}
+        self._search_index_source = None
+        self._search_index = ()
+        self._color_index_source = None
+        self._color_index = {}
 
     def refresh(self):
         self.wallpapers = discover_wallpapers(self.wallpaper_dir, self.video_dir)
+        self._search_index_source = None
+        self._search_index = ()
+        self._color_index_source = None
+        self._color_index = {}
 
     def set_metadata(self, metadata):
         self.metadata = metadata
+        self._color_index_source = None
+        self._color_index = {}
+
+    def _ensure_search_index(self):
+        if self._search_index_source is not self.wallpapers:
+            self._search_index = tuple((path, normalize_search_text(path.name)) for path in self.wallpapers)
+            self._search_index_source = self.wallpapers
+
+    def _ensure_color_index(self):
+        if self._color_index_source is self.wallpapers:
+            return
+        groups = {}
+        for path in self.wallpapers:
+            color = self.metadata.get(path.name, {}).get("color_group")
+            if color is not None:
+                groups.setdefault(color, []).append(path)
+        self._color_index = groups
+        self._color_index_source = self.wallpapers
 
     def get_all(self):
         return list(self.wallpapers)
@@ -91,27 +118,16 @@ class WallpaperRepository:
         if color_group is None:
             return self.get_all()
 
-        return [
-            path for path in self.wallpapers
-            if self.metadata.get(path.name, {}).get("color_group") == color_group
-        ]
+        self._ensure_color_index()
+        return list(self._color_index.get(color_group, ()))
 
     def filter_by_name(self, query):
         query = normalize_search_text(query)
         if not query:
             return self.get_all()
-        return [
-            path for path in self.wallpapers
-            if query in normalize_search_text(path.name)
-        ]
+        self._ensure_search_index()
+        return [path for path, normalized in self._search_index if query in normalized]
 
     def get_available_colors(self):
-        colors = []
-        seen = set()
-        for path in self.wallpapers:
-            color_group = self.metadata.get(path.name, {}).get("color_group")
-            if color_group is None or color_group in seen:
-                continue
-            seen.add(color_group)
-            colors.append(color_group)
-        return colors
+        self._ensure_color_index()
+        return list(self._color_index)
