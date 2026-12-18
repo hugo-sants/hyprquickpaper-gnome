@@ -1,6 +1,6 @@
 import math
+import sys
 import warnings
-from io import BytesIO
 from pathlib import Path
 
 import cairo
@@ -10,6 +10,11 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 
 from gi.repository import Gdk, GdkPixbuf, GLib
+_ARGB32_MEMORY_FORMAT = (
+    Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED
+    if sys.byteorder == "little"
+    else Gdk.MemoryFormat.A8R8G8B8_PREMULTIPLIED
+)
 
 warnings.filterwarnings(
     "ignore",
@@ -63,9 +68,13 @@ def load_masked_texture(cache_path, tile_width, panel_height, shear_abs, expecte
     pixbuf = None
     surface.flush()
 
-    png_buffer = BytesIO()
-    surface.write_to_png(png_buffer)
-    texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(png_buffer.getvalue()))
+    texture = Gdk.MemoryTexture.new(
+        output_width,
+        output_height,
+        _ARGB32_MEMORY_FORMAT,
+        GLib.Bytes.new(bytes(surface.get_data())),
+        surface.get_stride(),
+    )
 
     final_stat = cache_path.stat()
     if (final_stat.st_mtime_ns, final_stat.st_size) != expected_signature:
