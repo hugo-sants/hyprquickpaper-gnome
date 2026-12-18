@@ -73,14 +73,55 @@ def _server_running(connection):
 
 
 def _wait_for_server(connection, process=None, timeout=20):
+    if _server_running(connection):
+        return
+    context = GLib.MainContext.new()
+    loop = GLib.MainLoop.new(context, False)
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    outcome = {"ready": False, "error": None}
+
+    def changed(_connection, _sender, _path, _interface, _signal, parameters, *_data):
+        name, _old, new = parameters.unpack()
+        if name == BUS_NAME and new:
+            outcome["ready"] = True
+            loop.quit()
+
+    def check_process():
         if process is not None and process.poll() not in (None, 0):
-            raise RuntimeError(f"Hidamari exited during startup (status {process.returncode}).")
+            outcome["error"] = RuntimeError(f"Hidamari exited during startup (status {process.returncode}).")
+            loop.quit()
+            return GLib.SOURCE_REMOVE
+        if time.monotonic() >= deadline:
+            outcome["error"] = TimeoutError("Hidamari D-Bus server did not become available.")
+            loop.quit()
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    context.push_thread_default()
+    subscription = None
+    timer = None
+    try:
+        subscription = connection.signal_subscribe(
+            "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+            "/org/freedesktop/DBus", BUS_NAME, Gio.DBusSignalFlags.NONE, changed, None,
+        )
+        # Close the race between the initial check and signal subscription.
         if _server_running(connection):
             return
-        time.sleep(0.2)
-    raise TimeoutError("Hidamari D-Bus server did not become available.")
+        timer = GLib.timeout_source_new(200 if process is not None else max(1, int(timeout * 1000)))
+        timer.set_callback(lambda *_args: check_process())
+        timer.attach(context)
+        loop.run()
+        if outcome["error"] is not None:
+            raise outcome["error"]
+        if not outcome["ready"] and not _server_running(connection):
+            raise TimeoutError("Hidamari D-Bus server did not become available.")
+    finally:
+        if timer is not None:
+            timer.destroy()
+        if subscription is not None:
+            connection.signal_unsubscribe(subscription)
+        context.pop_thread_default()
 
 
 def _launch(command):
@@ -131,11 +172,15 @@ def save_video_selection(config_path, video_path):
         raise ValueError("Hidamari config has an invalid data_source mapping.")
 
     monitor_names = [name for name in sources if name != "Default"]
+    changed = config.get("mode") != "MODE_VIDEO" or sources.get("Default") != video_path or any(
+        sources[name] != video_path for name in monitor_names
+    )
     for name in monitor_names:
         sources[name] = video_path
     sources["Default"] = video_path
     config["mode"] = "MODE_VIDEO"
-    _write_config(config_path, config)
+    if changed:
+        _write_config(config_path, config)
     return monitor_names[0] if monitor_names else "Default"
 
 
@@ -148,8 +193,9 @@ def deactivate_hidamari():
 
     if config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        config["mode"] = "MODE_NULL"
-        _write_config(config_path, config)
+        if config.get("mode") != "MODE_NULL":
+            config["mode"] = "MODE_NULL"
+            _write_config(config_path, config)
 
     connection = _session_bus()
     if _name_has_owner(connection, PLAYER_BUS_NAME):
