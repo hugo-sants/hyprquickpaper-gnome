@@ -19,11 +19,17 @@ gi.require_version("Graphene", "1.0")
 from gi.repository import Gdk, GLib, Gsk, Graphene, Gtk
 
 from cache.metadata import MetadataStore
-from wallpaper.repository import WallpaperRepository
+from wallpaper.repository import (
+    WallpaperRepository,
+    is_video_wallpaper,
+    resolve_video_directory,
+    thumbnail_cache_path,
+)
 from ui.carousel_canvas import CarouselCanvas
 from ui.color_filter import ColorFilter
 from ui.settings import SettingsView
 from ui.texture_mask import load_masked_texture
+from integrations.hidamari import apply_video_wallpaper, deactivate_hidamari
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -52,9 +58,11 @@ class WallpaperPicker:
 
         self.config = self.load_config()
         self.wallpaper_dir = Path(self.config["wallpaper_path"]).expanduser()
+        self.video_dir = resolve_video_directory(self.config.get("video_path"))
         self.cache_dir = Path(self.config["cache_path"]).expanduser()
 
-        self.repository = WallpaperRepository(self.wallpaper_dir)
+        self.repository = WallpaperRepository(self.wallpaper_dir, self.video_dir)
+        self.wallpaper_sources = {}
         self.metadata_store = MetadataStore(self.cache_dir / "metadata.json")
         self.metadata_store.load()
         self.repository.set_metadata(self.metadata_store.data)
@@ -119,6 +127,7 @@ class WallpaperPicker:
         )
         self.max_fps = max(0, min(240, int(self.config.get("max_fps", 0))))
         self.shutting_down = False
+        self.wallpaper_apply_in_progress = False
         self.cache_process = None
         self.cache_poll_source = None
         self.cache_restart_requested = False
@@ -429,6 +438,7 @@ class WallpaperPicker:
 
         previous_count = len(self.wallpapers)
         self.wallpapers = self.repository.get_all()
+        self.wallpaper_sources = {wallpaper.name: wallpaper for wallpaper in self.wallpapers}
 
         if not self.wallpapers:
             self.selected_index = 0
@@ -448,6 +458,12 @@ class WallpaperPicker:
 
         self.prepare_visible_images()
         self.area.queue_draw()
+
+    def thumbnail_path_for_name(self, name):
+        source = self.wallpaper_sources.get(name)
+        if source is None:
+            return self.cache_dir / name
+        return thumbnail_cache_path(self.cache_dir, source)
 
     @staticmethod
     def load_image_texture(cache_path):
@@ -486,7 +502,7 @@ class WallpaperPicker:
         if name in self.image_loads or self.shutting_down:
             return False
 
-        cache_path = self.cache_dir / name
+        cache_path = thumbnail_cache_path(self.cache_dir, wall)
 
         try:
             future = self.image_load_executor.submit(
@@ -519,7 +535,7 @@ class WallpaperPicker:
         except (CancelledError, FileNotFoundError):
             return GLib.SOURCE_REMOVE
         except Exception as exc:
-            cache_path = self.cache_dir / name
+            cache_path = self.thumbnail_path_for_name(name)
             print(f"Failed to load thumbnail {cache_path}: {exc}", file=sys.stderr)
             try:
                 cache_path.unlink(missing_ok=True)
@@ -583,7 +599,7 @@ class WallpaperPicker:
         try:
             future = self.image_load_executor.submit(
                 load_masked_texture,
-                self.cache_dir / name,
+                self.thumbnail_path_for_name(name),
                 self.tile_width,
                 self.panel_h,
                 self.shear_abs,
@@ -662,7 +678,7 @@ class WallpaperPicker:
     def refresh_loaded_cache_entries(self):
         for name, image_info in list(self.images.items()):
             try:
-                current_stat = (self.cache_dir / name).stat()
+                current_stat = self.thumbnail_path_for_name(name).stat()
                 current_signature = (current_stat.st_mtime_ns, current_stat.st_size)
             except OSError:
                 current_signature = None
@@ -1033,22 +1049,51 @@ class WallpaperPicker:
         self.ensure_visible(self.target_selection)
 
     def activate_current(self):
-        if not self.wallpapers:
+        if not self.wallpapers or self.wallpaper_apply_in_progress:
             return
 
         path = self.wallpapers[self.selected_index]
+        if is_video_wallpaper(path):
+            apply_wallpaper = apply_video_wallpaper
+        else:
+            if not COMMANDS_SCRIPT.is_file():
+                print(f"Missing {COMMANDS_SCRIPT}", file=sys.stderr)
+                return
+            apply_wallpaper = self.apply_static_wallpaper
 
-        if not COMMANDS_SCRIPT.is_file():
-            print(f"Missing {COMMANDS_SCRIPT}", file=sys.stderr)
-            return
-
+        self.wallpaper_apply_in_progress = True
         try:
-            subprocess.Popen(["bash", str(COMMANDS_SCRIPT), str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError as exc:
-            print(f"Failed to apply wallpaper: {exc}", file=sys.stderr)
+            future = self.image_load_executor.submit(apply_wallpaper, path)
+        except RuntimeError as exc:
+            self.wallpaper_apply_in_progress = False
+            print(f"Failed to schedule wallpaper application: {exc}", file=sys.stderr)
             return
+        future.add_done_callback(
+            lambda completed: GLib.idle_add(self.finish_wallpaper_apply, completed)
+        )
 
+    @staticmethod
+    def apply_static_wallpaper(path):
+        deactivate_hidamari()
+        subprocess.run(
+            ["bash", str(COMMANDS_SCRIPT), str(path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+
+    def finish_wallpaper_apply(self, future):
+        self.wallpaper_apply_in_progress = False
+        if self.shutting_down:
+            return GLib.SOURCE_REMOVE
+        try:
+            future.result()
+        except Exception as exc:
+            print(f"Failed to apply wallpaper: {exc}", file=sys.stderr)
+            return GLib.SOURCE_REMOVE
         self.quit()
+        return GLib.SOURCE_REMOVE
 
     def on_key_pressed(self, _controller, keyval, _keycode, state):
         name = Gdk.keyval_name(keyval) or ""

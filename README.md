@@ -16,7 +16,14 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Visual color filtering
 - Mouse selection and navigation
 - GNOME keyboard shortcut integration
-- Applies the selected wallpaper through GNOME's desktop background settings
+- Applies static wallpapers through GNOME's desktop background settings
+- Applies animated video wallpapers through Hidamari integration
+
+## Animated Wallpapers with Hidamari
+
+HyprQuickPaper allows static and animated wallpapers to be selected from the same carousel. Videos are read from the `Hidamari` folder inside the user's Videos directory.
+
+When a video is selected, Hidamari applies it as an animated wallpaper across all monitors. When a static image is selected, Hidamari's playback is stopped and the selected image is applied as the GNOME wallpaper. Hidamari must be installed to use animated wallpapers.
 
 ## Screenshots
 
