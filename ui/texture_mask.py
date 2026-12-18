@@ -23,22 +23,37 @@ warnings.filterwarnings(
 )
 
 
-def load_masked_texture(cache_path, tile_width, panel_height, shear_abs, expected_signature):
+def load_masked_texture(cache_path, tile_width, panel_height, shear_abs, expected_signature, raw_cache=None, persist=False, defer_store=None):
     """Build the static, unselected-card mask outside the GTK main thread."""
     cache_path = Path(cache_path)
     initial_stat = cache_path.stat()
-    initial_signature = (initial_stat.st_mtime_ns, initial_stat.st_size)
-    if initial_signature != expected_signature:
+    initial_signature = (initial_stat.st_mtime_ns, initial_stat.st_size,
+                         initial_stat.st_dev, initial_stat.st_ino)
+    if initial_signature[:len(expected_signature)] != expected_signature:
         return None
-
-    pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
-    source_width = pixbuf.get_width()
-    source_height = pixbuf.get_height()
 
     shear_offset = shear_abs * panel_height
     cover_width = tile_width + shear_offset
     output_width = max(1, math.ceil(cover_width))
     output_height = max(1, math.ceil(panel_height))
+    geometry = (round(tile_width, 3), round(panel_height, 3), round(shear_abs, 4))
+    stride = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_ARGB32, output_width)
+    raw_path = None
+    if raw_cache is not None:
+        raw_path = raw_cache.path_for(cache_path, initial_stat, tile_width, panel_height,
+                                      shear_abs, output_width, output_height, stride)
+        data = raw_cache.load(raw_path, stride * output_height)
+        if data is not None:
+            final_stat = cache_path.stat()
+            if (final_stat.st_mtime_ns, final_stat.st_size, final_stat.st_dev, final_stat.st_ino) != (
+                    initial_stat.st_mtime_ns, initial_stat.st_size, initial_stat.st_dev, initial_stat.st_ino):
+                return None
+            texture = Gdk.MemoryTexture.new(output_width, output_height, _ARGB32_MEMORY_FORMAT, data, stride)
+            return texture, output_width, output_height, geometry, stride * output_height
+
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(cache_path))
+    source_width = pixbuf.get_width()
+    source_height = pixbuf.get_height()
 
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, output_width, output_height)
     cr = cairo.Context(surface)
@@ -68,19 +83,26 @@ def load_masked_texture(cache_path, tile_width, panel_height, shear_abs, expecte
     pixbuf = None
     surface.flush()
 
+    pixels = bytes(surface.get_data())
+    data = GLib.Bytes.new(pixels)
     texture = Gdk.MemoryTexture.new(
         output_width,
         output_height,
         _ARGB32_MEMORY_FORMAT,
-        GLib.Bytes.new(bytes(surface.get_data())),
+        data,
         surface.get_stride(),
     )
 
     final_stat = cache_path.stat()
-    if (final_stat.st_mtime_ns, final_stat.st_size) != expected_signature:
+    if (final_stat.st_mtime_ns, final_stat.st_size, final_stat.st_dev, final_stat.st_ino) != (
+            initial_stat.st_mtime_ns, initial_stat.st_size, initial_stat.st_dev, initial_stat.st_ino):
         return None
-
-    geometry = (round(tile_width, 3), round(panel_height, 3), round(shear_abs, 4))
+    if raw_cache is not None and raw_path is not None:
+        if persist:
+            raw_cache.store(raw_path, pixels)
+        elif defer_store is not None:
+            # Share the texture's immutable bytes until the deferred write.
+            defer_store((raw_path, data))
     return (
         texture,
         texture.get_width(),
