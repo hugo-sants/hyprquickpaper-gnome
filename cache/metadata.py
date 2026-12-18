@@ -10,12 +10,24 @@ from gi.repository import GdkPixbuf
 from wallpaper.color import classify_rgb, rgb_to_hex
 
 
+def _srgb_to_linear(value):
+    value /= 255.0
+    if value <= 0.04045:
+        return value / 12.92
+    return ((value + 0.055) / 1.055) ** 2.4
+
+
+_SRGB_LINEAR = tuple(_srgb_to_linear(value) for value in range(256))
+
+
 class MetadataStore:
     def __init__(self, path):
         self.path = Path(path).expanduser()
         self.data = {}
+        self.loaded_valid = False
 
     def load(self):
+        self.loaded_valid = False
         if not self.path.is_file():
             self.data = {}
             return self.data
@@ -23,7 +35,8 @@ class MetadataStore:
         try:
             with self.path.open("r", encoding="utf-8") as file:
                 data = json.load(file)
-            self.data = data if isinstance(data, dict) else {}
+            self.loaded_valid = isinstance(data, dict)
+            self.data = data if self.loaded_valid else {}
         except (OSError, UnicodeError, json.JSONDecodeError):
             self.data = {}
 
@@ -48,14 +61,15 @@ class MetadataStore:
         )
 
         temporary_path.replace(self.path)
+        self.loaded_valid = True
 
     def get(self, filename):
         entry = self.data.get(filename)
         return entry if isinstance(entry, dict) else None
 
-    def set(self, filename, wallpaper_path, source_stat, thumbnail_stat, dominant_color, color_group, cache_version):
+    def set(self, filename, wallpaper_path, source_stat, thumbnail_stat, dominant_color, color_group, cache_version, source_identity=None):
         self.data[filename] = {
-            "source": str(Path(wallpaper_path).resolve()),
+            "source": source_identity if source_identity is not None else str(Path(wallpaper_path).resolve()),
             "mtime": source_stat.st_mtime,
             "mtime_ns": source_stat.st_mtime_ns,
             "size": source_stat.st_size,
@@ -68,12 +82,12 @@ class MetadataStore:
             "color_group": color_group,
         }
 
-    def is_current(self, filename, wallpaper_path, source_stat, thumbnail_stat, cache_version):
+    def is_current(self, filename, wallpaper_path, source_stat, thumbnail_stat, cache_version, source_identity=None):
         entry = self.get(filename)
 
         return (
             entry is not None
-            and entry.get("source") == str(Path(wallpaper_path).resolve())
+            and entry.get("source") == (source_identity if source_identity is not None else str(Path(wallpaper_path).resolve()))
             and entry.get("mtime_ns") == source_stat.st_mtime_ns
             and entry.get("size") == source_stat.st_size
             and entry.get("device") == source_stat.st_dev
@@ -83,7 +97,7 @@ class MetadataStore:
             and entry.get("thumbnail_version") == cache_version
         )
 
-    def update_from_thumbnail(self, wallpaper_path, thumbnail_path, cache_version=1):
+    def update_from_thumbnail(self, wallpaper_path, thumbnail_path, cache_version=1, expected_source_signature=None):
         wallpaper_path = Path(wallpaper_path).expanduser()
         thumbnail_path = Path(thumbnail_path).expanduser()
         filename = wallpaper_path.name
@@ -96,8 +110,13 @@ class MetadataStore:
 
         if thumbnail_stat.st_size <= 0:
             return False
+        if expected_source_signature is not None and (
+                source_stat.st_mtime_ns, source_stat.st_size, source_stat.st_dev,
+                source_stat.st_ino) != expected_source_signature:
+            return False
 
-        if self.is_current(filename, wallpaper_path, source_stat, thumbnail_stat, cache_version):
+        source_identity = str(wallpaper_path.resolve())
+        if self.is_current(filename, wallpaper_path, source_stat, thumbnail_stat, cache_version, source_identity):
             return False
 
         try:
@@ -109,7 +128,15 @@ class MetadataStore:
         dominant_color = rgb_to_hex(red, green, blue)
         color_group = classify_rgb(red, green, blue)
 
-        self.set(filename, wallpaper_path, source_stat, thumbnail_stat, dominant_color, color_group, cache_version)
+        try:
+            def signature(stat):
+                return stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino
+            if (signature(wallpaper_path.stat()) != signature(source_stat)
+                    or signature(thumbnail_path.stat()) != signature(thumbnail_stat)):
+                return False
+        except OSError:
+            return False
+        self.set(filename, wallpaper_path, source_stat, thumbnail_stat, dominant_color, color_group, cache_version, source_identity)
         return True
 
     @staticmethod
@@ -154,13 +181,7 @@ class MetadataStore:
         if not samples:
             return 0, 0, 0
 
-        def srgb_to_linear(value):
-            value /= 255.0
-
-            if value <= 0.04045:
-                return value / 12.92
-
-            return ((value + 0.055) / 1.055) ** 2.4
+        srgb_to_linear = _SRGB_LINEAR.__getitem__
 
         def rgb_to_lab(red, green, blue):
             red = srgb_to_linear(red)
@@ -306,34 +327,30 @@ class MetadataStore:
             first[3:6]
         )
 
+        # Only the newest center can decrease a sample's nearest distance.
+        def distance_to(sample, center):
+            return (
+                (sample[3] - center[0]) ** 2
+                + (sample[4] - center[1]) ** 2
+                + (sample[5] - center[2]) ** 2
+            )
+
+        nearest_distances = [distance_to(sample, centers[0]) for sample in lab_samples]
         while len(centers) < cluster_count:
             best_sample = None
             best_distance = -1
-
-            for sample in lab_samples:
-                lab = sample[3:6]
-
-                distance = min(
-                    (
-                        (lab[0] - center[0]) ** 2
-                        + (lab[1] - center[1]) ** 2
-                        + (lab[2] - center[2]) ** 2
-                    )
-                    for center in centers
-                )
-
-                weighted_distance = (
-                    distance
-                    * sample[7]
-                )
-
+            for sample, distance in zip(lab_samples, nearest_distances):
+                weighted_distance = distance * sample[7]
                 if weighted_distance > best_distance:
                     best_distance = weighted_distance
                     best_sample = sample
-
-            centers.append(
-                best_sample[3:6]
-            )
+            center = best_sample[3:6]
+            centers.append(center)
+            if len(centers) < cluster_count:
+                for index, sample in enumerate(lab_samples):
+                    distance = distance_to(sample, center)
+                    if distance < nearest_distances[index]:
+                        nearest_distances[index] = distance
 
         groups = []
 
@@ -344,16 +361,13 @@ class MetadataStore:
             ]
 
             for sample in lab_samples:
-                lab = sample[3:6]
-
-                nearest_index = min(
-                    range(len(centers)),
-                    key=lambda index: (
-                        (lab[0] - centers[index][0]) ** 2
-                        + (lab[1] - centers[index][1]) ** 2
-                        + (lab[2] - centers[index][2]) ** 2
-                    ),
-                )
+                nearest_index = 0
+                nearest_distance = distance_to(sample, centers[0])
+                for index in range(1, len(centers)):
+                    distance = distance_to(sample, centers[index])
+                    if distance < nearest_distance:
+                        nearest_index = index
+                        nearest_distance = distance
 
                 groups[nearest_index].append(
                     sample
@@ -402,6 +416,8 @@ class MetadataStore:
                     )
                 )
 
+            if centers == new_centers:
+                break
             centers = new_centers
 
         best_cluster = None
