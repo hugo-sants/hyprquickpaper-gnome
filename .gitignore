@@ -19,3 +19,12 @@ Thumbs.db
 
 .cache/
 *.log
+
+# Local performance benchmarks and profiler output
+/tests/benchmark*
+/benchmarks/
+/.benchmarks/
+*.prof
+*.pstats
+*.syscap
+/perf.data*
