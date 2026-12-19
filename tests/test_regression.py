@@ -54,6 +54,78 @@ def pixels(texture):
     return b"".join(raw[y * stride:y * stride + width] for y in range(texture.get_height()))
 
 
+class TextureLifetimeTests(unittest.TestCase):
+    def setUp(self):
+        picker = self.picker = object.__new__(app.WallpaperPicker)
+        picker.wallpapers = [Path(f"{i}.jpg") for i in range(10)]
+        picker.wallpaper_sources = {wall.name: wall for wall in picker.wallpapers}
+        picker.visible_image_names = set(picker.wallpaper_sources)
+        picker.visual_selection = 0.0
+        picker.mask_geometry = lambda: (200, 500, .3)
+        picker.prepare_visible_images = lambda: None
+        picker._plan_complete = True
+        picker._metrics_enabled = False
+        picker._used_originals = set()
+        picker._used_masks = set()
+        picker._pending_mask_writes = {}
+        picker._mask_render_nodes = {}
+        image = (None, 1, 1, 100, 32, 4, 1, 2)
+        mask = (None, 1, 1, picker.mask_geometry(), 4, app.image_signature(image))
+        picker.images = OrderedDict.fromkeys(picker.wallpaper_sources, image)
+        picker.masked_images = OrderedDict.fromkeys(picker.wallpaper_sources, mask)
+        picker.image_cache_bytes = 80
+
+    def test_idle_keeps_neighbors_and_valid_masks(self):
+        p = self.picker
+        p._release_distant_textures()
+        self.assertEqual(set(p.images), {"8.jpg", "9.jpg", "0.jpg", "1.jpg", "2.jpg"})
+        self.assertEqual(set(p.masked_images), p.visible_image_names)
+        self.assertEqual(p.image_cache_bytes, 60)
+
+    def test_missing_or_stale_mask_keeps_fallback(self):
+        p = self.picker
+        p._remove_mask("3.jpg")
+        current = p.masked_images["4.jpg"]
+        p.masked_images["4.jpg"] = (*current[:5], (101, 32, 1, 2))
+        p.masked_images["5.jpg"] = (*current[:3], (210, 500, .3), *current[4:])
+        p._release_distant_textures()
+        self.assertTrue({"3.jpg", "4.jpg", "5.jpg"} <= p.images.keys())
+        self.assertEqual(p.image_cache_bytes, 68)
+
+    def test_empty_filter_keeps_masks_for_return(self):
+        p = self.picker
+        p.wallpapers = []
+        p.visible_image_names.clear()
+        p._release_distant_textures()
+        self.assertFalse(p.images)
+        self.assertEqual(set(p.masked_images), set(p.wallpaper_sources))
+        self.assertEqual(p.image_cache_bytes, 40)
+
+    def test_filter_waits_for_expanded_card(self):
+        p = self.picker
+        calls = []
+        p.area = types.SimpleNamespace(queue_draw=lambda: calls.append("draw"))
+        p.ensure_visible = calls.append
+        p._unavailable_images = set()
+        p.image_loads = {"0.jpg": object()}
+        original = p.images.pop("0.jpg")
+        p._present_filter()
+        self.assertTrue(p._filter_pending)
+        self.assertFalse(calls)
+        p.images["0.jpg"] = original
+        p._present_filter()
+        self.assertFalse(p._filter_pending)
+        self.assertEqual(calls, [0, "draw"])
+
+    def test_no_idle_cleanup_during_motion(self):
+        p = self.picker
+        p.shutting_down = p._opening = False
+        p.animation_source = 1
+        self.assertEqual(p._release_idle_resources(), GLib.SOURCE_REMOVE)
+        self.assertEqual(p.image_cache_bytes, 80)
+        self.assertIsNone(p._release_source)
+
+
 class RegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

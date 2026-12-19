@@ -56,6 +56,18 @@ KEY_JUMP_FORWARD = {"d"}
 KEY_JUMP_BACKWARD = {"u"}
 KEY_APPLY = {"return", "kp_enter", "space"}
 KEY_QUIT = {"escape"}
+ORIGINAL_RADIUS = 2
+
+
+def _release_free_pages():
+    # Cold Vulkan setup can leave large free arenas behind on glibc.
+    try:
+        import ctypes
+        trim = ctypes.CDLL(None).malloc_trim
+    except (ImportError, AttributeError, OSError):
+        return
+    trim.argtypes = (ctypes.c_size_t,)
+    trim(0)
 
 
 class WallpaperPicker:
@@ -151,10 +163,12 @@ class WallpaperPicker:
         self._used_originals = set()
         self._used_masks = set()
         self._load_plan_key = None
-        self._near_names = set()
         self._active_originals = ()
         self._active_masks = ()
         self._selection_plan_source = None
+        self._release_source = None
+        self._first_idle = True
+        self._filter_pending = False
         self._opening = False
         self._opening_timeout = None
         self._opening_required = ()
@@ -395,23 +409,7 @@ class WallpaperPicker:
     def apply_color_filter(self, color_group):
         self.active_color = color_group
         self.wallpapers = self.repository.filter_by_color(color_group)
-        self._load_plan_key = None
-        self._ready_collection = None
-        self._plan_complete = False
-
-        self._reset_animation()
-        self.selected_index = 0
-        self.visual_selection = 0.0
-        self.target_selection = 0.0
-        self.content_x = 0.0
-        self.target_x = 0.0
-
-        if self.wallpapers:
-            self.ensure_visible(0)
-        else:
-            self.prepare_visible_images()
-
-        self.area.queue_draw()
+        self._reset_filter_view()
 
     def on_search_key(self, key):
         if key in KEY_NEXT:
@@ -432,6 +430,9 @@ class WallpaperPicker:
             self.wallpapers = self.repository.filter_by_name(query)
         else:
             self.wallpapers = self.repository.filter_by_color(self.active_color)
+        self._reset_filter_view()
+
+    def _reset_filter_view(self):
         self._load_plan_key = None
         self._ready_collection = None
         self._plan_complete = False
@@ -443,11 +444,19 @@ class WallpaperPicker:
         self.content_x = 0.0
         self.target_x = 0.0
 
-        if self.wallpapers:
-            self.ensure_visible(0)
-        else:
-            self.prepare_visible_images()
+        self.prepare_visible_images()
+        self._present_filter()
 
+    def _present_filter(self):
+        # Keep the last snapshot until the first expanded card can be drawn.
+        if self.wallpapers:
+            name = self.wallpapers[0].name
+            if (name not in self.images and name not in self._unavailable_images
+                    and (self.image_loads or self.mask_loads)):
+                self._filter_pending = True
+                return
+            self.ensure_visible(0)
+        self._filter_pending = False
         self.area.queue_draw()
 
     def install_css(self):
@@ -535,7 +544,7 @@ class WallpaperPicker:
             or name in self._unavailable_images
             for name in self._active_masks)
         if ready and self._fits_resident_collection():
-            ready = all(name in self.images and name in self.masked_images
+            ready = all(name in self.masked_images
                         or name in self._unavailable_images
                         for name in self._opening_required)
         if ready or not (self.image_loads or self.mask_loads):
@@ -693,6 +702,9 @@ class WallpaperPicker:
             callback(*args)
         self._pump_loads()
         self._maybe_present_picker()
+        if self._filter_pending and not self.shutting_down:
+            self._present_filter()
+            return GLib.SOURCE_REMOVE
         # The animation tick already schedules a redraw.
         if (self._completion_draw and not self.shutting_down and not self._opening
                 and self.animation_source is None):
@@ -1338,6 +1350,7 @@ class WallpaperPicker:
             )
 
     def _reset_animation(self):
+        self._filter_pending = False
         if self.animation_source is not None:
             self.area.remove_tick_callback(self.animation_source)
             self.animation_source = None
@@ -1346,6 +1359,9 @@ class WallpaperPicker:
         self._scroll_velocity = self._selection_velocity = 0.0
 
     def start_animation(self):
+        if self._release_source is not None:
+            GLib.source_remove(self._release_source)
+            self._release_source = None
         targets = (self.target_x, self.target_selection)
         if self.animation_source is None:
             frame_clock = self.area.get_frame_clock()
@@ -1369,6 +1385,7 @@ class WallpaperPicker:
         return GLib.SOURCE_REMOVE
 
     def set_target_scroll(self, value, animate=True):
+        self._filter_pending = False
         self.target_x = float(value)
 
         if not animate:
@@ -1404,7 +1421,6 @@ class WallpaperPicker:
             return
         if not self.wallpapers:
             self.visible_image_names.clear()
-            self._near_names.clear()
             self._load_plan = self._near_plan = self._far_plan = ()
             self._active_originals = self._active_masks = ()
             self._load_plan_key = None
@@ -1443,11 +1459,6 @@ class WallpaperPicker:
                                 ordered.setdefault(wall.name, wall)
             self._load_plan = tuple(ordered.values())
             self.visible_image_names = set(ordered)
-            self._near_names = {
-                self.wallpapers[i % count].name for i in positions
-                if abs(i - self.visual_selection) <= visible_range - 1
-            }
-            self._near_names.update(self.wallpapers[i % count].name for i in range(target - 1, target + 2))
             active_originals = {}
             active_masks = {}
             if self.tile_width > 0:
@@ -1460,7 +1471,6 @@ class WallpaperPicker:
                     x += self.card_offset(i, self.visual_selection, extra_half)
                     if x <= viewport + self.margin and x + self.tile_width >= -self.margin:
                         name = self.wallpapers[i % count].name
-                        self._near_names.add(name)
                         if abs(i - self.visual_selection) < 1.0:
                             active_originals.setdefault(name, None)
                         else:
@@ -1477,19 +1487,20 @@ class WallpaperPicker:
                         active_masks.setdefault(self.wallpapers[i % count].name, None)
             self._active_originals = tuple(active_originals)
             self._active_masks = tuple(active_masks)
-            if self._fits_resident_collection():
-                self._near_names.update(ordered)
-            else:
-                # Only cards likely to expand need an original alongside the static mask.
-                centers = (self.visual_selection, float(target),
-                           self._predict_selection(self._frame_period),
-                           self._predict_selection(self._frame_period * 2.0))
-                self._near_names = {self.wallpapers[i % count].name
-                                    for center in centers
-                                    for i in range(math.floor(center) - 2, math.floor(center) + 4)}
-                self._near_names.update(self._active_originals)
-            self._near_plan = tuple((name, wall) for name, wall in ordered.items() if name in self._near_names)
-            self._far_plan = tuple((name, wall) for name, wall in ordered.items() if name not in self._near_names)
+            # Keep both directions ready and cover the whole path of a page jump.
+            centers = (self.visual_selection, float(target),
+                       self._predict_selection(self._frame_period),
+                       self._predict_selection(self._frame_period * 2.0))
+            near = {self.wallpapers[i % count].name
+                    for center in centers
+                    for i in range(math.floor(center) - ORIGINAL_RADIUS,
+                                   math.ceil(center) + ORIGINAL_RADIUS + 1)}
+            if 1 < abs(target - visual) <= 2 * visible_range + 1:
+                lo, hi = sorted((visual, target))
+                near.update(self.wallpapers[i % count].name for i in range(lo, hi))
+            near.update(self._active_originals)
+            self._near_plan = tuple((name, wall) for name, wall in ordered.items() if name in near)
+            self._far_plan = tuple((name, wall) for name, wall in ordered.items() if name not in near)
             for name in ordered:
                 if name in self.images:
                     self.images.move_to_end(name)
@@ -1504,11 +1515,53 @@ class WallpaperPicker:
         self.trim_image_cache(self.visible_image_names)
         self._pump_loads()
 
+    def _can_maintain_cache(self):
+        return (not self.shutting_down and not self._opening and self.animation_source is None
+                and self.drag_start_x is None and not self.pointer_down and self._plan_complete
+                and not self.image_loads and not self.mask_loads and self._mask_write_future is None)
+
+    def _release_idle_resources(self):
+        if self._can_maintain_cache():
+            previous_bytes = self.image_cache_bytes
+            self._release_distant_textures()
+            if self._first_idle or previous_bytes - self.image_cache_bytes >= 16 * 1024 * 1024:
+                self.image_load_executor.submit(_release_free_pages)
+            self._first_idle = False
+        self._release_source = None
+        return GLib.SOURCE_REMOVE
+
+    def _release_distant_textures(self):
+        count = len(self.wallpapers)
+        center = round(self.visual_selection)
+        keep = {self.wallpapers[i % count].name
+                for i in range(center - ORIGINAL_RADIUS, center + ORIGINAL_RADIUS + 1)} if count else set()
+        geometry = self.mask_geometry()
+        for name, image in tuple(self.images.items()):
+            if name in keep:
+                continue
+            mask = self.masked_images.get(name)
+            if (name not in self.visible_image_names or
+                    (mask is not None and mask[3] == geometry and mask[5] == image_signature(image))):
+                self._remove_original(name)
+        # Filters are transient. Keep masks available when clearing a search.
+        if count == len(self.wallpaper_sources):
+            for name in tuple(self.masked_images):
+                if name not in self.visible_image_names and name not in self._pending_mask_writes:
+                    self._remove_mask(name)
+        if not self._plan_complete:
+            self._load_plan_key = None
+            self.prepare_visible_images()
+
     def _pump_mask_writes(self):
-        if (self.shutting_down or self._opening or self.animation_source is not None
-                or self.drag_start_x is not None or self.pointer_down
-                or self.image_loads or self.mask_loads or self._mask_write_future is not None
-                or not self._pending_mask_writes or self._raw_mask_cache is None):
+        if not self._can_maintain_cache():
+            return
+        if not self._pending_mask_writes or self._raw_mask_cache is None:
+            if self._release_source is None and (
+                    self._first_idle or len(self.images) > min(len(self.wallpapers), 2 * ORIGINAL_RADIUS + 1)
+                    or (len(self.wallpapers) == len(self.wallpaper_sources)
+                        and len(self.masked_images) > len(self.visible_image_names))):
+                self._release_source = GLib.timeout_add(550, self._release_idle_resources,
+                                                        priority=GLib.PRIORITY_LOW)
             return
         _name, (path, data) = self._pending_mask_writes.popitem(last=False)
         def write():
@@ -1885,7 +1938,8 @@ class WallpaperPicker:
                 self._completion_source = None
             self._completions.clear()
         self.color_filter.cancel_search()
-        for field in ("_cache_retry_source", "_cache_change_source", "_opening_timeout", "_selection_plan_source"):
+        for field in ("_cache_retry_source", "_cache_change_source", "_opening_timeout",
+                      "_selection_plan_source", "_release_source"):
             source = getattr(self, field)
             if source is not None:
                 GLib.source_remove(source)
@@ -1932,6 +1986,7 @@ class Application(Gtk.Application):
 
 
 def main():
+    os.environ.setdefault("GSK_CACHE_TIMEOUT", "1")
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     app = Application()
     raise SystemExit(app.run(sys.argv))
