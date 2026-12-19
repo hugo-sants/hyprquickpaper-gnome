@@ -39,7 +39,6 @@ from integrations.hidamari import apply_video_wallpaper, deactivate_hidamari
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
-COMMANDS_SCRIPT = APP_DIR / "scripts" / "commands.sh"
 
 
 def thumbnail_signature(stat):
@@ -1778,14 +1777,8 @@ class WallpaperPicker:
             return
 
         path = self.wallpapers[self.selected_index]
-        if is_video_wallpaper(path):
-            apply_wallpaper = apply_video_wallpaper
-        else:
-            if not COMMANDS_SCRIPT.is_file():
-                print(f"Missing {COMMANDS_SCRIPT}", file=sys.stderr)
-                return
-            apply_wallpaper = self.apply_static_wallpaper
-
+        video = is_video_wallpaper(path)
+        apply_wallpaper = apply_video_wallpaper if video else self.apply_static_wallpaper
         self.wallpaper_apply_in_progress = True
         try:
             if self._apply_executor is None:
@@ -1795,20 +1788,42 @@ class WallpaperPicker:
             self.wallpaper_apply_in_progress = False
             print(f"Failed to schedule wallpaper application: {exc}", file=sys.stderr)
             return
+        self.window.set_visible(False)
+        self.window.unrealize()
         future.add_done_callback(
             lambda completed: self._queue_completion(self.finish_wallpaper_apply, completed)
         )
 
     @staticmethod
     def apply_static_wallpaper(path):
-        deactivate_hidamari()
-        subprocess.run(
-            ["bash", str(COMMANDS_SCRIPT), str(path)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-        )
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        uri = Gio.File.new_for_path(str(path)).get_uri()
+        settings = Gio.Settings.new("org.gnome.desktop.background")
+        settings.delay()
+        for key in ("picture-uri", "picture-uri-dark"):
+            if not settings.set_string(key, uri):
+                settings.revert()
+                raise RuntimeError(f"Cannot update GNOME background setting {key}")
+        WallpaperPicker._static_fade(uri)
+        try:
+            deactivate_hidamari()
+            settings.apply()
+            Gio.Settings.sync()
+        except Exception:
+            WallpaperPicker._static_fade("")
+            raise
+
+    @staticmethod
+    def _static_fade(uri):
+        try:
+            connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            connection.emit_signal(
+                "org.gnome.Shell", "/wallpaper/picker", "wallpaper.picker", "StaticFade",
+                GLib.Variant("(s)", (uri,)),
+            )
+        except GLib.Error:
+            pass
 
     def finish_wallpaper_apply(self, future):
         self.wallpaper_apply_in_progress = False
@@ -1817,6 +1832,8 @@ class WallpaperPicker:
         try:
             future.result()
         except Exception as exc:
+            if not self.window.get_visible():
+                self.window.present()
             print(f"Failed to apply wallpaper: {exc}", file=sys.stderr)
             return GLib.SOURCE_REMOVE
         self.quit()
