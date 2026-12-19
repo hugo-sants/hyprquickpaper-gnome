@@ -25,6 +25,12 @@ def _flatpak_installed():
     flatpak = shutil.which("flatpak")
     if flatpak is None:
         return False
+    # The exported launcher avoids spawning Flatpak for every wallpaper change.
+    for folder in GLib.get_system_data_dirs():
+        directory = Path(folder)
+        if (directory.parts[-3:] == ("flatpak", "exports", "share")
+                and (directory / "applications" / f"{APP_ID}.desktop").is_file()):
+            return True
     try:
         result = subprocess.run(
             [flatpak, "info", APP_ID], capture_output=True, text=True, timeout=10
@@ -184,6 +190,28 @@ def save_video_selection(config_path, video_path):
     return monitor_names[0] if monitor_names else "Default"
 
 
+def _notify_server(connection, started):
+    # Only the specific background instance started by the picker may be retired.
+    try:
+        owner, = connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetNameOwner", GLib.Variant("(s)", (BUS_NAME,)), GLib.VariantType.new("(s)"),
+            Gio.DBusCallFlags.NONE, 1000, None,
+        ).unpack()
+        connection.emit_signal(
+            "org.gnome.Shell", "/wallpaper/picker", "wallpaper.picker", "HidamariServer",
+            GLib.Variant("(sb)", (owner, started)),
+        )
+    except GLib.Error:
+        pass
+
+
+def _start_server(connection, command):
+    process = _launch(command)
+    _wait_for_server(connection, process)
+    _notify_server(connection, True)
+
+
 def deactivate_hidamari():
     """Stop the active Hidamari player before applying a static GNOME wallpaper."""
     try:
@@ -191,8 +219,10 @@ def deactivate_hidamari():
     except RuntimeError:
         return False
 
+    headless = False
     if config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
+        headless = config.get("is_show_systray") is False and config.get("mode") == "MODE_VIDEO"
         if config.get("mode") != "MODE_NULL":
             config["mode"] = "MODE_NULL"
             _write_config(config_path, config)
@@ -210,6 +240,8 @@ def deactivate_hidamari():
             10000,
             None,
         )
+        if headless:
+            _notify_server(connection, False)
     return True
 
 
@@ -227,6 +259,16 @@ def _call_video(connection, video_path, monitor):
     )
 
 
+def _video_fade(connection, active):
+    try:
+        connection.emit_signal(
+            "org.gnome.Shell", "/wallpaper/picker", "wallpaper.picker", "VideoFade",
+            GLib.Variant("(b)", (active,)),
+        )
+    except GLib.Error:
+        pass
+
+
 def apply_video_wallpaper(video_path):
     video_path = Path(video_path).expanduser().resolve()
     if not video_path.is_file():
@@ -237,16 +279,19 @@ def apply_video_wallpaper(video_path):
     running = _server_running(connection)
 
     if not running and not config_path.is_file():
-        process = _launch(launch_command)
-        _wait_for_server(connection, process)
+        _start_server(connection, launch_command)
         running = True
 
     monitor = save_video_selection(config_path, video_path)
 
-    if running:
-        _call_video(connection, video_path, monitor)
-    else:
-        process = _launch(launch_command)
-        _wait_for_server(connection, process)
+    _video_fade(connection, True)
+    try:
+        if running:
+            _call_video(connection, video_path, monitor)
+        else:
+            _start_server(connection, launch_command)
+    except Exception:
+        _video_fade(connection, False)
+        raise
 
     return True
