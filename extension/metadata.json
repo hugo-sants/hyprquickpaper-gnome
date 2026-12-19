@@ -1,0 +1,7 @@
+{
+  "uuid": "hyprquickpaper-fade@hugo-sants.github.com",
+  "name": "HyprQuickPaper Fade",
+  "description": "Fade between images and Hidamari videos selected in HyprQuickPaper.",
+  "shell-version": ["51"],
+  "url": "https://github.com/hugo-sants/hyprquickpaper-gnome"
+}
