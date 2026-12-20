@@ -29,12 +29,6 @@ When a video is selected, Hidamari applies it as an animated wallpaper across al
 
 For static images, the extension waits for GNOME to paint the selected background before fading out the old one over 280 ms. For videos, it keeps the previous background visible while Hidamari starts and fades it out over 360 ms. Both transitions reuse the existing background or video texture and respect the system animation setting.
 
-For large local RGB JPEG and PNG files in Zoom mode on a single 1× display, the extension can build the mipmap level Mutter uses for that screen in small strips. A short-lived GJS helper decodes with Glycin and exits after sending one frame. It never writes an image to disk. This keeps a full-resolution upload out of the Shell and leaves the wallpaper URI, original files and thumbnails intact. Other formats, unsupported configurations and helper failures use the standard Shell loader.
-
-During quick switches the extension can reuse up to 32 MiB of recent mipmap data. It drops temporary buffers and old cache entries after a pause. This budget only covers retained wallpaper textures in the extension. The active desktop, decoder, graphics driver and Hidamari also use memory.
-
-When you return to an image, the extension allows ten seconds to switch back to video before it asks an idle Hidamari server started by this picker to quit. An open control panel, an enabled tray icon or active playback keeps the server running. The next video after shutdown requires a fresh start.
-
 Without the extension, GNOME handles image transitions and Hidamari handles video playback.
 
 From the project directory, install the extension for your user.
