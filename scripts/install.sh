@@ -59,6 +59,7 @@ cp -r "$PROJECT_DIR/scripts" "$INSTALL_DIR/"
 cp -r "$PROJECT_DIR/cache" "$INSTALL_DIR/"
 cp -r "$PROJECT_DIR/wallpaper" "$INSTALL_DIR/"
 cp -r "$PROJECT_DIR/ui" "$INSTALL_DIR/"
+cp -r "$PROJECT_DIR/integrations" "$INSTALL_DIR/"
 
 CONFIG_EXAMPLE="$INSTALL_DIR/config.example.json"
 

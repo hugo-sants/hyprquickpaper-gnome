@@ -10,13 +10,36 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Selected wallpaper remains highlighted while other wallpapers stay visible
 - Supports large wallpaper collections
 - Generates and updates thumbnail cache in the background
-- Loads only the thumbnails needed by the visible carousel
+- Keeps masked cards ready and prefetches full thumbnails for expansion in both directions
 - Renders the carousel with GTK GSK snapshots and persistent GdkTexture objects
 - Filename search with case- and accent-insensitive matching
 - Visual color filtering
 - Mouse selection and navigation
 - GNOME keyboard shortcut integration
-- Applies the selected wallpaper through GNOME's desktop background settings
+- Applies static wallpapers through GNOME's desktop background settings
+- Applies animated video wallpapers through Hidamari integration
+
+## Animated Wallpapers with Hidamari
+
+HyprQuickPaper allows static and animated wallpapers to be selected from the same carousel. Videos are read from the `Hidamari` folder inside the user's Videos directory.
+
+When a video is selected, Hidamari applies it as an animated wallpaper across all monitors. When a static image is selected, Hidamari's playback is stopped and the selected image is applied as the GNOME wallpaper. Hidamari must be installed to use animated wallpapers.
+
+### Optional wallpaper fade on GNOME Shell 51
+
+For static images, the extension waits for GNOME to paint the selected background before fading out the old one over 280 ms. For videos, it keeps the previous background visible while Hidamari starts and fades it out over 360 ms. Both transitions reuse the existing background or video texture and respect the system animation setting.
+
+Without the extension, GNOME handles image transitions and Hidamari handles video playback.
+
+From the project directory, install the extension for your user.
+
+```sh
+dest="$HOME/.local/share/gnome-shell/extensions/hyprquickpaper-fade@hugo-sants.github.com"
+mkdir -p "$dest"
+install -m 644 extension/metadata.json extension/extension.js extension/texture.js extension/decode.js "$dest/"
+```
+
+Sign out and back in after installing or updating the extension. Then run `gnome-extensions enable hyprquickpaper-fade@hugo-sants.github.com`. To remove only the fade, run `gnome-extensions uninstall hyprquickpaper-fade@hugo-sants.github.com`.
 
 ## Screenshots
 

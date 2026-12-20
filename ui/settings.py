@@ -30,16 +30,19 @@ class SettingsView(Gtk.Box):
         self.settings = dict(settings)
 
         for key, (label, digits) in self.value_labels.items():
-            label.set_text(self.format_value(self.settings[key], digits))
+            value = self.format_value(self.settings[key], digits)
+            if label.get_text() != value:
+                label.set_text(value)
 
         for key, button in self.color_buttons.items():
             rgba = Gdk.RGBA()
 
-            if rgba.parse(self.settings[key]):
+            if rgba.parse(self.settings[key]) and not rgba.equal(button.get_rgba()):
                 button.set_rgba(rgba)
 
     def install_css(self):
         provider = Gtk.CssProvider()
+        self._css_provider = provider
         css_path = Path(__file__).resolve().parent / "settings.css"
         provider.load_from_path(str(css_path))
         Gtk.StyleContext.add_provider_for_display(self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
