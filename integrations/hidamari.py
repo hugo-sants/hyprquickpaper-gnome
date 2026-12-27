@@ -21,6 +21,31 @@ OBJECT_PATH = "/io/github/jeffshee/Hidamari/server"
 INTERFACE = "io.github.jeffshee.hidamari.server"
 
 
+# Hidamari 3.7 uses FFmpeg's automatic frame threading for a single still.
+# Scope the override to its private Flatpak /tmp and this exact invocation.
+_FLATPAK_BACKGROUND = r'''
+if [ -x /app/bin/ffmpeg ] && dir=$(mktemp -d /tmp/hidamari-still.XXXXXXXX); then
+    if cat > "$dir/ffmpeg" <<'EOF'
+#!/bin/sh
+if [ "$#" = 8 ] && [ "$1" = -y ] && [ "$2" = -ss ] && [ "$4" = -i ] &&
+   [ "$6" = -vframes ] && [ "$7" = 1 ]; then
+    case "$8" in
+        */hidamari/static-??????.png)
+            exec /app/bin/ffmpeg -filter_threads 1 -threads 1 "$1" "$2" "$3" "$4" "$5" "$6" "$7" -threads 1 -compression_level 1 "$8" ;;
+    esac
+fi
+exec /app/bin/ffmpeg "$@"
+EOF
+    then
+        if chmod 700 "$dir/ffmpeg"; then
+            export PATH="$dir:$PATH"
+        fi
+    fi
+fi
+exec hidamari -b
+'''
+
+
 def _flatpak_installed():
     flatpak = shutil.which("flatpak")
     if flatpak is None:
@@ -43,7 +68,7 @@ def _flatpak_installed():
 def _installation():
     if _flatpak_installed():
         config = Path.home() / ".var" / "app" / APP_ID / "config" / "hidamari" / "config.json"
-        return config, ["flatpak", "run", APP_ID, "-b"]
+        return config, ["flatpak", "run", "--command=sh", APP_ID, "-c", _FLATPAK_BACKGROUND]
 
     native_config = Path(
         os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))

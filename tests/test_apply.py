@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -73,6 +74,32 @@ class ApplyTests(unittest.TestCase):
                 command.return_value.returncode = 0
                 self.assertTrue(hidamari._flatpak_installed())
                 command.assert_called_once()
+
+    def test_flatpak_limits_threads_only_for_hidamari_stills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name, body in (
+                ("ffmpeg", 'printf "%s\\n" "$@"'),
+                ("hidamari", 'exec ffmpeg -y -ss 00:00:01 -i "$VIDEO" -vframes 1 "$OUTPUT"'),
+            ):
+                program = folder / name
+                program.write_text("#!/bin/sh\n" + body + "\n")
+                program.chmod(0o700)
+            script = hidamari._FLATPAK_BACKGROUND.replace(
+                "/app/bin/ffmpeg", str(folder / "ffmpeg")
+            ).replace("/tmp/hidamari-still.", tmp + "/hidamari-still.")
+            video = "a video $HOME.mp4"
+            for output, optimized in (("/config/hidamari/static-123456.png", True),
+                                      ("/other/static-123456.png", False)):
+                result = subprocess.run(
+                    ["sh", "-c", script], check=True, capture_output=True, text=True,
+                    env={"PATH": f"{tmp}:/usr/bin:/bin", "VIDEO": video, "OUTPUT": output},
+                )
+                args = ["-y", "-ss", "00:00:01", "-i", video, "-vframes", "1"]
+                if optimized:
+                    args = ["-filter_threads", "1", "-threads", "1", *args,
+                            "-threads", "1", "-compression_level", "1"]
+                self.assertEqual(result.stdout.splitlines(), [*args, output])
 
     def test_server_notification_uses_unique_owner_after_startup(self):
         connection = Mock()
