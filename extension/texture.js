@@ -8,6 +8,15 @@ const ROWS = 64;
 const MAX_SIDE = 8192;
 const REUSE_BYTES = 32 * 1024 * 1024;
 
+export function hidamariStill(file) {
+    return file?.get_parent()?.get_basename() === 'hidamari' &&
+        /^static-[0-9]{6}\.png$/.test(file.get_basename());
+}
+
+function supportedImage(file) {
+    return /\.(jpe?g|png)$/i.test(file.get_path() ?? '');
+}
+
 function screen() {
     if (Main.layoutManager.monitors.length !== 1 || global.display.get_monitor_scale(0) !== 1)
         return null;
@@ -109,6 +118,8 @@ export class WallpaperTextures {
     }
 
     stopWatching() {
+        this.resume?.();
+        this.resume = null;
         if (this.pending) {
             this.pending.background.disconnect(this.pending.id);
             this.pending = null;
@@ -116,12 +127,12 @@ export class WallpaperTextures {
     }
 
     trim() {
-        this.stopWatching();
         this.recent.clear();
         this.scratch = null;
     }
 
     reset() {
+        this.stopWatching();
         this.job?.cancel();
         this.trim();
         const background = this.scaled?.deref();
@@ -135,33 +146,50 @@ export class WallpaperTextures {
         this.reset();
     }
 
-    prepare(file) {
-        const path = file?.get_path();
-        if (!path || !/\.(jpe?g|png)$/i.test(path) || !screen())
+    prepare(file, switchingVideo = false) {
+        if (!screen() || (file && !switchingVideo && !supportedImage(file)))
             return;
         const manager = Main.layoutManager._bgManagers?.[0];
         const background = (manager?._newBackgroundActor ?? manager?.backgroundActor)?.content?.background;
-        if (!background || background._file?.equal(file))
+        if (!background || (file && background._file?.equal(file) && !switchingVideo))
             return;
+        this.watch(manager, background, file, switchingVideo);
+    }
 
-        // Intercept only the next matching instance, before its async file query
-        // completes. Other wallpapers and the Shell prototype stay untouched.
+    watch(manager, background, file, switchingVideo) {
         const id = background.connect('bg-changed', () => {
             background.disconnect(id);
             this.pending = null;
+            this.resume = null;
             const next = manager._newBackgroundActor?.content?.background;
-            if (!next?._file?.equal(file) || next._style !== GDesktopEnums.BackgroundStyle.ZOOM ||
+            if (!next?._file || next._style !== GDesktopEnums.BackgroundStyle.ZOOM ||
                 typeof next._loadImage !== 'function' || typeof next._watchFile !== 'function' ||
                 typeof next._setLoaded !== 'function' || !next._cancellable || typeof next._emitChangedSignal !== 'function')
                 return;
             const native = next._loadImage;
-            const job = new Gio.Cancellable();
-            this.job = job;
-            next._loadImage = async target => {
-                delete next._loadImage;
+            const same = background._file?.equal(next._file);
+            const matches = file ? next._file.equal(file) : !same && hidamariStill(next._file);
+            if (!matches) {
+                if (file && !switchingVideo)
+                    return;
+
+                // Hidamari restores the previous image before installing its next
+                // still. Keep the cover until the actual target is ready.
+                this.watch(manager, next, file, switchingVideo);
+                if (switchingVideo || same)
+                    this.defer(next, native);
+                return;
+            }
+            if (file && !supportedImage(file))
+                return;
+            const expected = file ?? next._file;
+            const load = async target => {
+                if (next._cancellable.is_cancelled())
+                    return;
+                const job = new Gio.Cancellable();
+                this.job = job;
                 try {
-                    if (!job.is_cancelled() && target.equal(file) &&
-                        await this.load(next, target, job))
+                    if (target.equal(expected) && await this.load(next, target, job))
                         return;
                 } catch {
                     // Unsupported frames, I/O failures and unavailable helpers use Shell's loader.
@@ -172,8 +200,28 @@ export class WallpaperTextures {
                 if (!next._cancellable.is_cancelled())
                     await native.call(next, target);
             };
+
+            // Video covers this still. Avoid uploading it during the visible fade.
+            if (!file) {
+                this.defer(next, load);
+            } else {
+                next._loadImage = target => {
+                    delete next._loadImage;
+                    return load(target);
+                };
+            }
         });
         this.pending = {background, id};
+    }
+
+    defer(background, load) {
+        let deferred = null;
+        this.resume = () => {
+            delete background._loadImage;
+            if (!background._cancellable.is_cancelled() && deferred)
+                load.call(background, deferred);
+        };
+        background._loadImage = target => { deferred = target; };
     }
 
     async load(background, file, job) {
@@ -197,7 +245,9 @@ export class WallpaperTextures {
             background.set_texture(entry.texture, background._style, null);
             this.scaled = new WeakRef(background);
             background._setLoaded();
-            if (etag) {
+            if (hidamariStill(file)) {
+                this.scratch = null;
+            } else if (etag) {
                 this.recent.delete(path);
                 this.recent.set(path, {...entry, etag});
                 let bytes = 0;

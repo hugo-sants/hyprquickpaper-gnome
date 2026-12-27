@@ -21,6 +21,31 @@ OBJECT_PATH = "/io/github/jeffshee/Hidamari/server"
 INTERFACE = "io.github.jeffshee.hidamari.server"
 
 
+# Hidamari 3.7 uses FFmpeg's automatic frame threading for a single still.
+# Scope the override to its private Flatpak /tmp and this exact invocation.
+_FLATPAK_BACKGROUND = r'''
+if [ -x /app/bin/ffmpeg ] && dir=$(mktemp -d /tmp/hidamari-still.XXXXXXXX); then
+    if cat > "$dir/ffmpeg" <<'EOF'
+#!/bin/sh
+if [ "$#" = 8 ] && [ "$1" = -y ] && [ "$2" = -ss ] && [ "$4" = -i ] &&
+   [ "$6" = -vframes ] && [ "$7" = 1 ]; then
+    case "$8" in
+        */hidamari/static-??????.png)
+            exec /app/bin/ffmpeg -filter_threads 1 -threads 1 "$1" "$2" "$3" "$4" "$5" "$6" "$7" -threads 1 -compression_level 1 "$8" ;;
+    esac
+fi
+exec /app/bin/ffmpeg "$@"
+EOF
+    then
+        if chmod 700 "$dir/ffmpeg"; then
+            export PATH="$dir:$PATH"
+        fi
+    fi
+fi
+exec hidamari -b
+'''
+
+
 def _flatpak_installed():
     flatpak = shutil.which("flatpak")
     if flatpak is None:
@@ -43,7 +68,7 @@ def _flatpak_installed():
 def _installation():
     if _flatpak_installed():
         config = Path.home() / ".var" / "app" / APP_ID / "config" / "hidamari" / "config.json"
-        return config, ["flatpak", "run", APP_ID, "-b"]
+        return config, ["flatpak", "run", "--command=sh", APP_ID, "-c", _FLATPAK_BACKGROUND]
 
     native_config = Path(
         os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
@@ -190,26 +215,77 @@ def save_video_selection(config_path, video_path):
     return monitor_names[0] if monitor_names else "Default"
 
 
-def _notify_server(connection, started):
-    # Only the specific background instance started by the picker may be retired.
+def _server_marker(connection):
+    guid = connection.get_guid()
+    if not guid or not Gio.dbus_is_guid(guid):
+        return None
+    return Path(GLib.get_user_runtime_dir()) / f"hyprquickpaper-hidamari-{guid}"
+
+
+def _server_owner(connection):
     try:
         owner, = connection.call_sync(
             "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
             "GetNameOwner", GLib.Variant("(s)", (BUS_NAME,)), GLib.VariantType.new("(s)"),
-            Gio.DBusCallFlags.NONE, 1000, None,
+            Gio.DBusCallFlags.NO_AUTO_START, 1000, None,
         ).unpack()
-        connection.emit_signal(
-            "org.gnome.Shell", "/wallpaper/picker", "wallpaper.picker", "HidamariServer",
-            GLib.Variant("(sb)", (owner, started)),
-        )
+        return owner
     except GLib.Error:
-        pass
+        return None
+
+
+def _owns_server(connection, owner, process):
+    # The Flatpak bus proxy and native server share the session created by _launch.
+    try:
+        pid, = connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID", GLib.Variant("(s)", (owner,)), GLib.VariantType.new("(u)"),
+            Gio.DBusCallFlags.NO_AUTO_START, 1000, None,
+        ).unpack()
+        return process.poll() is None and os.getsid(pid) == process.pid
+    except (GLib.Error, OSError):
+        return False
 
 
 def _start_server(connection, command):
     process = _launch(command)
     _wait_for_server(connection, process)
-    _notify_server(connection, True)
+    owner = _server_owner(connection)
+    marker = _server_marker(connection)
+    if owner and marker and _owns_server(connection, owner, process):
+        try:
+            _write_config(marker, owner)
+        except OSError:
+            pass
+
+
+def _stop_owned_server(connection):
+    marker = _server_marker(connection)
+    if not marker or not marker.is_file():
+        return False
+    try:
+        owner = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(owner, str) or not Gio.dbus_is_unique_name(owner)
+            or owner != _server_owner(connection) or _name_has_owner(connection, f"{APP_ID}.gui")):
+        return False
+
+    # The server stops its own player and restores the background before returning.
+    try:
+        connection.call_sync(
+            owner, OBJECT_PATH, INTERFACE, "quit", GLib.Variant("()", ()), None,
+            Gio.DBusCallFlags.NO_AUTO_START, 10000, None,
+        )
+    except GLib.Error:
+        if _name_has_owner(connection, owner):
+            raise
+    try:
+        if json.loads(marker.read_text(encoding="utf-8")) == owner:
+            marker.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    return True
 
 
 def deactivate_hidamari():
@@ -222,12 +298,14 @@ def deactivate_hidamari():
     headless = False
     if config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        headless = config.get("is_show_systray") is False and config.get("mode") == "MODE_VIDEO"
+        headless = config.get("is_show_systray") is False and config.get("mode") in ("MODE_VIDEO", "MODE_NULL")
         if config.get("mode") != "MODE_NULL":
             config["mode"] = "MODE_NULL"
             _write_config(config_path, config)
 
     connection = _session_bus()
+    if headless and _stop_owned_server(connection):
+        return True
     if _name_has_owner(connection, PLAYER_BUS_NAME):
         connection.call_sync(
             PLAYER_BUS_NAME,
@@ -240,8 +318,6 @@ def deactivate_hidamari():
             10000,
             None,
         )
-        if headless:
-            _notify_server(connection, False)
     return True
 
 

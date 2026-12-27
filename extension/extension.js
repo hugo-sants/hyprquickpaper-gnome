@@ -6,11 +6,10 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Signals from 'resource:///org/gnome/shell/misc/signals.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {WallpaperTextures} from './texture.js';
+import {hidamariStill, WallpaperTextures} from './texture.js';
 
 const PICKER_ID = 'wallpaper.picker';
 const HIDAMARI = 'io.github.jeffshee.Hidamari';
-const SERVER_IDLE_MS = 10000;
 const RECENT_IMAGES = 5;
 const IMAGE_IDLE_MS = 4500;
 const VIDEO_FADE_MS = 360;
@@ -45,21 +44,12 @@ export default class WallpaperFade extends Extension {
         this.images = new Map();
         this.textures = new WallpaperTextures(this.path);
         this.trimId = 0;
-        this.server = null;
-        this.idleCheck = null;
         this.request = Gio.DBus.session.signal_subscribe(
             PICKER_ID, PICKER_ID, null, '/wallpaper/picker',
             null, Gio.DBusSignalFlags.NONE, (_bus, _sender, _path, _iface, signal, args) => {
-                if (signal === 'HidamariServer') {
-                    this.serverChanged(...args.deepUnpack());
-                    return;
-                }
-                if (signal === 'VideoFade')
-                    this.cancelIdleCheck();
                 if (signal !== 'VideoFade' && signal !== 'StaticFade')
                     return;
                 this.clear();
-                this.textures.stopWatching();
                 const [value] = args.deepUnpack();
                 if (!value)
                     return;
@@ -68,6 +58,9 @@ export default class WallpaperFade extends Extension {
                     this.rememberImage(target);
                 if (St.Settings.get().enable_animations)
                     this.prepare(target);
+                const cover = this.covers.get(0);
+                if (target || cover)
+                    this.textures.prepare(target, !!cover?.fromPlayer);
             });
 
         this.hiddenPickers = new Set();
@@ -105,7 +98,6 @@ export default class WallpaperFade extends Extension {
     }
 
     rememberImage(file) {
-        this.textures.prepare(file);
         const uri = file.get_uri();
         this.images.delete(uri);
         this.images.set(uri, file);
@@ -123,6 +115,8 @@ export default class WallpaperFade extends Extension {
             }
             this.trimId = 0;
             this.trimImages(1);
+            if (!this.covers.size)
+                this.textures.stopWatching();
             this.textures.trim();
             return GLib.SOURCE_REMOVE;
         });
@@ -136,54 +130,6 @@ export default class WallpaperFade extends Extension {
             this.images.delete(uri);
             releaseTexture(background, file);
         }
-    }
-
-    cancelIdleCheck() {
-        if (this.idleCheck?.timer)
-            GLib.source_remove(this.idleCheck.timer);
-        this.idleCheck = null;
-    }
-
-    serverChanged(owner, started) {
-        if (!Gio.dbus_is_unique_name(owner))
-            return;
-        if (started) {
-            this.cancelIdleCheck();
-            this.server = owner;
-        } else if (owner === this.server) {
-            this.cancelIdleCheck();
-            const check = {};
-            this.idleCheck = check;
-            check.timer = GLib.timeout_add(GLib.PRIORITY_LOW, SERVER_IDLE_MS, () => {
-                check.timer = 0;
-                this.stopIdleServer(owner, check);
-                return GLib.SOURCE_REMOVE;
-            });
-        }
-    }
-
-    stopIdleServer(owner, check) {
-        const flags = Gio.DBusCallFlags.NO_AUTO_START;
-        Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
-            'org.freedesktop.DBus', 'ListNames', null, null, flags, 1000, null, (bus, result) => {
-                let names;
-                try {
-                    [names] = bus.call_finish(result).deepUnpack();
-                } catch {
-                    return;
-                }
-                if (this.idleCheck !== check)
-                    return;
-                this.idleCheck = null;
-                if (!names.includes(owner) || names.includes(`${HIDAMARI}.player`) ||
-                    names.includes(`${HIDAMARI}.gui`))
-                    return;
-                // Address the original unique owner, never a replacement server.
-                bus.call(owner, '/io/github/jeffshee/Hidamari/server',
-                    'io.github.jeffshee.hidamari.server', 'quit',
-                    null, null, flags, 1000, null, null);
-                this.server = null;
-            });
     }
 
     prepare(target) {
@@ -224,11 +170,16 @@ export default class WallpaperFade extends Extension {
 
             const {x, y, width, height} = monitor;
             const cover = new Clutter.Actor({content, x, y, width, height, reactive: false});
+            cover.fromPlayer = !!player;
             this.covers.set(monitor.index, cover);
             cover.connect('destroy', () => {
                 if (cover.timer)
                     GLib.source_remove(cover.timer);
                 cover.content = null;
+                const pending = manager._newBackgroundActor?.content?.background;
+                const outgoing = manager.backgroundActor?.content?.background?._file;
+                if (!target && player && pending && hidamariStill(outgoing))
+                    releaseTexture(pending, outgoing);
                 if (this.covers.delete(monitor.index) && !this.covers.size)
                     this.clear();
             });
@@ -284,8 +235,7 @@ export default class WallpaperFade extends Extension {
                 if (users === 2)
                     cover.connect('destroy', release);
             }
-            if (player && outgoing?.get_parent()?.get_basename() === 'hidamari' &&
-                /^static-[0-9]{6}\.png$/.test(outgoing.get_basename()))
+            if (player && hidamariStill(outgoing))
                 releaseTexture(manager.backgroundActor.content.background, outgoing);
             previous.hide();
             previous = manager.backgroundActor;
@@ -334,6 +284,7 @@ export default class WallpaperFade extends Extension {
         if (this.expiry)
             GLib.source_remove(this.expiry);
         this.expiry = 0;
+        this.textures.stopWatching();
         const covers = [...this.covers.values()];
         this.covers.clear();
         for (const cover of covers)
@@ -352,9 +303,7 @@ export default class WallpaperFade extends Extension {
         if (this.trimId)
             GLib.source_remove(this.trimId);
         this.images.clear();
-        this.textures.destroy();
-        this.cancelIdleCheck();
-        this.server = null;
         this.clear();
+        this.textures.destroy();
     }
 }

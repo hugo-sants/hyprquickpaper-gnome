@@ -25,11 +25,15 @@ HyprQuickPaper allows static and animated wallpapers to be selected from the sam
 
 When a video is selected, Hidamari applies it as an animated wallpaper across all monitors. When a static image is selected, Hidamari's playback is stopped and the selected image is applied as the GNOME wallpaper. Hidamari must be installed to use animated wallpapers.
 
+When you return to an image, the picker asks its own background Hidamari server to exit immediately. It keeps the server running if the Hidamari window or tray icon is in use, or if another application started it. This works without the Shell extension.
+
 ### Optional GNOME Shell 51 extension
 
 HyprQuickPaper Fade keeps the picker out of docks that respect GNOME’s window list. This can also hide it from Alt+Tab. The keyboard shortcut still opens the picker.
 
 For static images, the extension waits for GNOME to paint the selected background before fading out the old one over 280 ms. For videos, it keeps the previous background visible while Hidamari starts and fades it out over 360 ms. Both transitions reuse the existing background or video texture and respect the system animation setting.
+
+On a single display at 100% scale with zoom enabled, the extension can reuse decoded RGB data for large JPEG and PNG backgrounds in `$XDG_CACHE_HOME/hyprquickpaper/backgrounds` (normally `~/.cache/hyprquickpaper/backgrounds`). The disk cache has a 256 MiB budget and skips writes on RAM filesystems or when less than 1 GiB is free. You can remove this directory without affecting your originals or thumbnails.
 
 Without the extension, the picker appears as a regular window. GNOME handles image transitions and Hidamari handles video playback.
 
