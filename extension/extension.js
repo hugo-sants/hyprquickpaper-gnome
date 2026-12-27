@@ -10,7 +10,6 @@ import {WallpaperTextures} from './texture.js';
 
 const PICKER_ID = 'wallpaper.picker';
 const HIDAMARI = 'io.github.jeffshee.Hidamari';
-const SERVER_IDLE_MS = 10000;
 const RECENT_IMAGES = 5;
 const IMAGE_IDLE_MS = 4500;
 const VIDEO_FADE_MS = 360;
@@ -45,17 +44,9 @@ export default class WallpaperFade extends Extension {
         this.images = new Map();
         this.textures = new WallpaperTextures(this.path);
         this.trimId = 0;
-        this.server = null;
-        this.idleCheck = null;
         this.request = Gio.DBus.session.signal_subscribe(
             PICKER_ID, PICKER_ID, null, '/wallpaper/picker',
             null, Gio.DBusSignalFlags.NONE, (_bus, _sender, _path, _iface, signal, args) => {
-                if (signal === 'HidamariServer') {
-                    this.serverChanged(...args.deepUnpack());
-                    return;
-                }
-                if (signal === 'VideoFade')
-                    this.cancelIdleCheck();
                 if (signal !== 'VideoFade' && signal !== 'StaticFade')
                     return;
                 this.clear();
@@ -136,54 +127,6 @@ export default class WallpaperFade extends Extension {
             this.images.delete(uri);
             releaseTexture(background, file);
         }
-    }
-
-    cancelIdleCheck() {
-        if (this.idleCheck?.timer)
-            GLib.source_remove(this.idleCheck.timer);
-        this.idleCheck = null;
-    }
-
-    serverChanged(owner, started) {
-        if (!Gio.dbus_is_unique_name(owner))
-            return;
-        if (started) {
-            this.cancelIdleCheck();
-            this.server = owner;
-        } else if (owner === this.server) {
-            this.cancelIdleCheck();
-            const check = {};
-            this.idleCheck = check;
-            check.timer = GLib.timeout_add(GLib.PRIORITY_LOW, SERVER_IDLE_MS, () => {
-                check.timer = 0;
-                this.stopIdleServer(owner, check);
-                return GLib.SOURCE_REMOVE;
-            });
-        }
-    }
-
-    stopIdleServer(owner, check) {
-        const flags = Gio.DBusCallFlags.NO_AUTO_START;
-        Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
-            'org.freedesktop.DBus', 'ListNames', null, null, flags, 1000, null, (bus, result) => {
-                let names;
-                try {
-                    [names] = bus.call_finish(result).deepUnpack();
-                } catch {
-                    return;
-                }
-                if (this.idleCheck !== check)
-                    return;
-                this.idleCheck = null;
-                if (!names.includes(owner) || names.includes(`${HIDAMARI}.player`) ||
-                    names.includes(`${HIDAMARI}.gui`))
-                    return;
-                // Address the original unique owner, never a replacement server.
-                bus.call(owner, '/io/github/jeffshee/Hidamari/server',
-                    'io.github.jeffshee.hidamari.server', 'quit',
-                    null, null, flags, 1000, null, null);
-                this.server = null;
-            });
     }
 
     prepare(target) {
@@ -353,8 +296,6 @@ export default class WallpaperFade extends Extension {
             GLib.source_remove(this.trimId);
         this.images.clear();
         this.textures.destroy();
-        this.cancelIdleCheck();
-        this.server = null;
         this.clear();
     }
 }
