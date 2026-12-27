@@ -8,6 +8,7 @@ import * as Signals from 'resource:///org/gnome/shell/misc/signals.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {WallpaperTextures} from './texture.js';
 
+const PICKER_ID = 'wallpaper.picker';
 const HIDAMARI = 'io.github.jeffshee.Hidamari';
 const SERVER_IDLE_MS = 10000;
 const RECENT_IMAGES = 5;
@@ -47,7 +48,7 @@ export default class WallpaperFade extends Extension {
         this.server = null;
         this.idleCheck = null;
         this.request = Gio.DBus.session.signal_subscribe(
-            'wallpaper.picker', 'wallpaper.picker', null, '/wallpaper/picker',
+            PICKER_ID, PICKER_ID, null, '/wallpaper/picker',
             null, Gio.DBusSignalFlags.NONE, (_bus, _sender, _path, _iface, signal, args) => {
                 if (signal === 'HidamariServer') {
                     this.serverChanged(...args.deepUnpack());
@@ -68,6 +69,39 @@ export default class WallpaperFade extends Extension {
                 if (St.Settings.get().enable_animations)
                     this.prepare(target);
             });
+
+        this.hiddenPickers = new Set();
+        global.display.connectObject('window-created', (_, window) => this.watchPicker(window), this);
+        for (const window of global.display.list_all_windows())
+            this.watchPicker(window);
+    }
+
+    watchPicker(window) {
+        if (window.get_window_type() !== Meta.WindowType.NORMAL)
+            return;
+
+        // On Wayland the GTK ID arrives after window-created, before the first map.
+        if (!window.mapped && !window.get_gtk_application_id()) {
+            const stop = () => window.disconnectObject(this);
+            window.connectObject('notify::gtk-application-id', () => {
+                stop();
+                this.hidePicker(window);
+            }, 'notify::mapped', stop, 'unmanaged', stop, this);
+            return;
+        }
+        this.hidePicker(window);
+    }
+
+    hidePicker(window) {
+        if (window.get_gtk_application_id() !== PICKER_ID || window.skip_taskbar)
+            return;
+
+        window.hide_from_window_list();
+        this.hiddenPickers.add(window);
+        window.connectObject('unmanaged', () => {
+            this.hiddenPickers.delete(window);
+            window.disconnectObject(this);
+        }, this);
     }
 
     rememberImage(file) {
@@ -307,6 +341,13 @@ export default class WallpaperFade extends Extension {
     }
 
     disable() {
+        global.display.disconnectObject(this);
+        for (const window of global.display.list_all_windows())
+            window.disconnectObject(this);
+        for (const window of this.hiddenPickers)
+            window.show_in_window_list();
+        this.hiddenPickers.clear();
+
         Gio.DBus.session.signal_unsubscribe(this.request);
         if (this.trimId)
             GLib.source_remove(this.trimId);

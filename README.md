@@ -25,11 +25,13 @@ HyprQuickPaper allows static and animated wallpapers to be selected from the sam
 
 When a video is selected, Hidamari applies it as an animated wallpaper across all monitors. When a static image is selected, Hidamari's playback is stopped and the selected image is applied as the GNOME wallpaper. Hidamari must be installed to use animated wallpapers.
 
-### Optional wallpaper fade on GNOME Shell 51
+### Optional GNOME Shell 51 extension
+
+HyprQuickPaper Fade keeps the picker out of docks that respect GNOME’s window list. This can also hide it from Alt+Tab. The keyboard shortcut still opens the picker.
 
 For static images, the extension waits for GNOME to paint the selected background before fading out the old one over 280 ms. For videos, it keeps the previous background visible while Hidamari starts and fades it out over 360 ms. Both transitions reuse the existing background or video texture and respect the system animation setting.
 
-Without the extension, GNOME handles image transitions and Hidamari handles video playback.
+Without the extension, the picker appears as a regular window. GNOME handles image transitions and Hidamari handles video playback.
 
 From the project directory, install the extension for your user.
 
@@ -39,7 +41,7 @@ mkdir -p "$dest"
 install -m 644 extension/metadata.json extension/extension.js extension/texture.js extension/decode.js "$dest/"
 ```
 
-Sign out and back in after installing or updating the extension. Then run `gnome-extensions enable hyprquickpaper-fade@hugo-sants.github.com`. To remove only the fade, run `gnome-extensions uninstall hyprquickpaper-fade@hugo-sants.github.com`.
+Sign out and back in after installing or updating the extension. Then run `gnome-extensions enable hyprquickpaper-fade@hugo-sants.github.com`. To remove the extension, run `gnome-extensions uninstall hyprquickpaper-fade@hugo-sants.github.com`.
 
 ## Screenshots
 
