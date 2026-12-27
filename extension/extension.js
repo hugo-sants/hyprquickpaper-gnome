@@ -6,7 +6,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Signals from 'resource:///org/gnome/shell/misc/signals.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {WallpaperTextures} from './texture.js';
+import {hidamariStill, WallpaperTextures} from './texture.js';
 
 const PICKER_ID = 'wallpaper.picker';
 const HIDAMARI = 'io.github.jeffshee.Hidamari';
@@ -50,7 +50,6 @@ export default class WallpaperFade extends Extension {
                 if (signal !== 'VideoFade' && signal !== 'StaticFade')
                     return;
                 this.clear();
-                this.textures.stopWatching();
                 const [value] = args.deepUnpack();
                 if (!value)
                     return;
@@ -59,6 +58,9 @@ export default class WallpaperFade extends Extension {
                     this.rememberImage(target);
                 if (St.Settings.get().enable_animations)
                     this.prepare(target);
+                const cover = this.covers.get(0);
+                if (target || cover)
+                    this.textures.prepare(target, !!cover?.fromPlayer);
             });
 
         this.hiddenPickers = new Set();
@@ -96,7 +98,6 @@ export default class WallpaperFade extends Extension {
     }
 
     rememberImage(file) {
-        this.textures.prepare(file);
         const uri = file.get_uri();
         this.images.delete(uri);
         this.images.set(uri, file);
@@ -114,6 +115,8 @@ export default class WallpaperFade extends Extension {
             }
             this.trimId = 0;
             this.trimImages(1);
+            if (!this.covers.size)
+                this.textures.stopWatching();
             this.textures.trim();
             return GLib.SOURCE_REMOVE;
         });
@@ -167,11 +170,16 @@ export default class WallpaperFade extends Extension {
 
             const {x, y, width, height} = monitor;
             const cover = new Clutter.Actor({content, x, y, width, height, reactive: false});
+            cover.fromPlayer = !!player;
             this.covers.set(monitor.index, cover);
             cover.connect('destroy', () => {
                 if (cover.timer)
                     GLib.source_remove(cover.timer);
                 cover.content = null;
+                const pending = manager._newBackgroundActor?.content?.background;
+                const outgoing = manager.backgroundActor?.content?.background?._file;
+                if (!target && player && pending && hidamariStill(outgoing))
+                    releaseTexture(pending, outgoing);
                 if (this.covers.delete(monitor.index) && !this.covers.size)
                     this.clear();
             });
@@ -227,8 +235,7 @@ export default class WallpaperFade extends Extension {
                 if (users === 2)
                     cover.connect('destroy', release);
             }
-            if (player && outgoing?.get_parent()?.get_basename() === 'hidamari' &&
-                /^static-[0-9]{6}\.png$/.test(outgoing.get_basename()))
+            if (player && hidamariStill(outgoing))
                 releaseTexture(manager.backgroundActor.content.background, outgoing);
             previous.hide();
             previous = manager.backgroundActor;
@@ -277,6 +284,7 @@ export default class WallpaperFade extends Extension {
         if (this.expiry)
             GLib.source_remove(this.expiry);
         this.expiry = 0;
+        this.textures.stopWatching();
         const covers = [...this.covers.values()];
         this.covers.clear();
         for (const cover of covers)
@@ -295,7 +303,7 @@ export default class WallpaperFade extends Extension {
         if (this.trimId)
             GLib.source_remove(this.trimId);
         this.images.clear();
-        this.textures.destroy();
         this.clear();
+        this.textures.destroy();
     }
 }
