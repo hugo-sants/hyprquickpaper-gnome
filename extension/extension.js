@@ -8,8 +8,9 @@ import * as Signals from 'resource:///org/gnome/shell/misc/signals.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {hidamariStill, WallpaperTextures} from './texture.js';
 
+import {DesktopSession, OBJECT, PLAYER} from './desktop-session.js';
+
 const PICKER_ID = 'wallpaper.picker';
-const HIDAMARI = 'io.github.jeffshee.Hidamari';
 const RECENT_IMAGES = 5;
 const IMAGE_IDLE_MS = 4500;
 const VIDEO_FADE_MS = 360;
@@ -19,7 +20,7 @@ const STARTUP_TIMEOUT_MS = 8000;
 function playerMonitor(actor) {
     const w = actor.get_meta_window();
     return w?.get_window_type() === Meta.WindowType.DESKTOP &&
-        w.get_gtk_application_id() === `${HIDAMARI}.player`
+        w.get_gtk_application_id() === PLAYER
         ? w.get_monitor() : -1;
 }
 
@@ -44,6 +45,18 @@ export default class WallpaperFade extends Extension {
         this.images = new Map();
         this.textures = new WallpaperTextures(this.path);
         this.trimId = 0;
+        this.desktop = new DesktopSession();
+        this.ready = Gio.DBus.session.signal_subscribe(
+            PLAYER, PLAYER, 'Ready', OBJECT, null, Gio.DBusSignalFlags.NONE, () => {
+                this.desktop.ready();
+                const cover = this.covers.get(0);
+                if (!cover?.fromPlayer || cover.attached || cover.staticTarget)
+                    return;
+                const actor = global.get_window_actors().find(a =>
+                    a.get_meta_window()?.get_gtk_application_id() === PLAYER);
+                if (actor)
+                    this.reveal(cover, actor);
+            });
         this.request = Gio.DBus.session.signal_subscribe(
             PICKER_ID, PICKER_ID, null, '/wallpaper/picker',
             null, Gio.DBusSignalFlags.NONE, (_bus, _sender, _path, _iface, signal, args) => {
@@ -64,12 +77,12 @@ export default class WallpaperFade extends Extension {
             });
 
         this.hiddenPickers = new Set();
-        global.display.connectObject('window-created', (_, window) => this.watchPicker(window), this);
+        global.display.connectObject('window-created', (_, window) => this.watchWindow(window), this);
         for (const window of global.display.list_all_windows())
-            this.watchPicker(window);
+            this.watchWindow(window);
     }
 
-    watchPicker(window) {
+    watchWindow(window) {
         if (window.get_window_type() !== Meta.WindowType.NORMAL)
             return;
 
@@ -78,15 +91,20 @@ export default class WallpaperFade extends Extension {
             const stop = () => window.disconnectObject(this);
             window.connectObject('notify::gtk-application-id', () => {
                 stop();
-                this.hidePicker(window);
+                this.identifyWindow(window);
             }, 'notify::mapped', stop, 'unmanaged', stop, this);
             return;
         }
-        this.hidePicker(window);
+        this.identifyWindow(window);
     }
 
-    hidePicker(window) {
-        if (window.get_gtk_application_id() !== PICKER_ID || window.skip_taskbar)
+    identifyWindow(window) {
+        const id = window.get_gtk_application_id();
+        if (id === PLAYER) {
+            this.desktop.prepareWindow(window);
+            return;
+        }
+        if (id !== PICKER_ID || window.skip_taskbar)
             return;
 
         window.hide_from_window_list();
@@ -156,12 +174,12 @@ export default class WallpaperFade extends Extension {
                 continue;
             if (target && !player && bg.content.background._file?.equal(target))
                 continue;
-            const texture = player?.get_texture()?.get_texture();
             let content;
             if (player) {
-                if (texture?.get_n_planes() !== 1)
+                // The Wayland video lives in a subsurface above the empty GTK parent.
+                content = player.paint_to_content(null);
+                if (!content)
                     continue;
-                content = Clutter.TextureContent.new_from_texture(texture.get_plane(0), null);
             } else {
                 const {background, brightness, vignette, vignette_sharpness} = bg.content;
                 content = new Meta.BackgroundContent({meta_display: global.display,
@@ -171,6 +189,7 @@ export default class WallpaperFade extends Extension {
             const {x, y, width, height} = monitor;
             const cover = new Clutter.Actor({content, x, y, width, height, reactive: false});
             cover.fromPlayer = !!player;
+            cover.staticTarget = !!target;
             this.covers.set(monitor.index, cover);
             cover.connect('destroy', () => {
                 if (cover.timer)
@@ -184,7 +203,12 @@ export default class WallpaperFade extends Extension {
                     this.clear();
             });
             this.watchBackground(manager, cover, target, player);
-            bg.get_parent().insert_child_above(cover, bg);
+            if (player && !target) {
+                cover.set_position(0, 0);
+                player.insert_child_at_index(cover, 1);
+            } else {
+                bg.get_parent().insert_child_above(cover, bg);
+            }
         }
         if (!this.covers.size)
             this.clear();
@@ -252,18 +276,38 @@ export default class WallpaperFade extends Extension {
 
     reveal(cover, actor) {
         cover.attached = true;
-        cover.get_parent().remove_child(cover);
-        cover.set_position(0, 0);
-        // Above the video surface, below desktop widgets.
-        actor.insert_child_at_index(cover, 1);
+        if (cover.get_parent() !== actor) {
+            cover.get_parent().remove_child(cover);
+            cover.set_position(0, 0);
+            actor.insert_child_at_index(cover, 1);
+        }
         const fade = () => {
             actor.disconnectObject(cover);
             if (cover.timer)
                 GLib.source_remove(cover.timer);
             cover.timer = 0;
-            this.fade(cover, VIDEO_FADE_MS);
+            // Exclude the first buffer upload and color setup from the fade.
+            let paints = 0;
+            global.stage.connectObject('after-paint', () => {
+                if (++paints < 2) {
+                    cover.queue_redraw();
+                    return;
+                }
+                global.stage.disconnectObject(cover);
+                this.fade(cover, VIDEO_FADE_MS);
+            }, cover);
+            cover.queue_redraw();
         };
-        // GTK may draw an empty window before VLC submits the first video frame.
+        if (cover.fromPlayer) {
+            actor.connectObject('damaged', fade, cover);
+            // Covered desktops may already be paused at the first decoded frame.
+            cover.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                cover.timer = 0;
+                fade();
+                return GLib.SOURCE_REMOVE;
+            });
+            return;
+        }
         actor.connectObject('first-frame', () => {
             let updates = 0;
             actor.connectObject('damaged', () => {
@@ -300,10 +344,13 @@ export default class WallpaperFade extends Extension {
         this.hiddenPickers.clear();
 
         Gio.DBus.session.signal_unsubscribe(this.request);
+        Gio.DBus.session.signal_unsubscribe(this.ready);
         if (this.trimId)
             GLib.source_remove(this.trimId);
         this.images.clear();
         this.clear();
         this.textures.destroy();
+        this.desktop.destroy();
+        this.desktop = null;
     }
 }

@@ -1,7 +1,9 @@
 {
   "uuid": "hyprquickpaper-fade@hugo-sants.github.com",
   "name": "HyprQuickPaper Fade",
-  "description": "Hide the HyprQuickPaper picker from window lists and fade between images and Hidamari videos.",
-  "shell-version": ["51"],
+  "description": "Integrate native Wayland video wallpapers with GNOME, hide the picker from window lists and fade between wallpapers.",
+  "shell-version": [
+    "51"
+  ],
   "url": "https://github.com/hugo-sants/hyprquickpaper-gnome"
 }
