@@ -1,30 +1,12 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
 
-INSTALL_DIR="$HOME/.local/share/hyprquickpaper-gnome"
-CACHE_DIR="$HOME/.cache/hyprquickpaper"
-
-echo "HyprQuickPaper GNOME uninstallation"
-echo
-
-if [[ -d "$INSTALL_DIR" ]]; then
-rm -rf "$INSTALL_DIR"
-echo "Removed: $INSTALL_DIR"
-else
-echo "Installation directory not found: $INSTALL_DIR"
+dir=${XDG_DATA_HOME:-"$HOME/.local/share"}/hyprquickpaper-gnome
+if [[ -x "$dir/hyprquickpaper" ]]; then
+    "$dir/hyprquickpaper" --remove-shortcut
 fi
-
-if [[ -d "$CACHE_DIR" ]]; then
-rm -rf "$CACHE_DIR"
-echo "Removed: $CACHE_DIR"
-else
-echo "Cache directory not found: $CACHE_DIR"
+if [[ -x "$dir/hyprquickpaper-player" ]]; then
+    "$dir/hyprquickpaper-player" stop 2>/dev/null || true
 fi
-
-echo
-echo "The GNOME custom shortcut is managed separately through GSettings."
-echo "Remove 'HyprQuickPaper GNOME' from:"
-echo "Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts"
-echo
-echo "Uninstallation complete."
+rm -f -- "$dir/hyprquickpaper" "$dir/hyprquickpaper-player"
+printf 'Kept preferences, thumbnails and wallpapers. Remove the GNOME Shell extension in Extensions or with make uninstall-extension.\n'

@@ -28,3 +28,7 @@ Thumbs.db
 *.pstats
 *.syscap
 /perf.data*
+
+# Rust build output
+/target/
+/dist/
