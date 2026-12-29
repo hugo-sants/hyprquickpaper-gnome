@@ -10,5 +10,6 @@
     "shear": 0.3,
     "spacing": 4.0,
     "vertical_scale": 1.1,
+    "video_path": "",
     "wallpaper_path": ""
 }

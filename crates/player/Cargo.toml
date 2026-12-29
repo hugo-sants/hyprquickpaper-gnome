@@ -1,0 +1,11 @@
+[package]
+name = "hyprquickpaper-player"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gtk.workspace = true
+gst = { version = "0.24", package = "gstreamer", features = ["v1_24"] }
+gio.workspace = true
+hqp-protocol.workspace = true

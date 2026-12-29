@@ -1,0 +1,8 @@
+[package]
+name = "hqp-protocol"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gio.workspace = true

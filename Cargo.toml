@@ -1,0 +1,20 @@
+[workspace]
+members = ["crates/picker", "crates/player", "crates/protocol"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
+gio = { version = "0.21", features = ["v2_80"] }
+hqp-protocol = { path = "crates/protocol" }
+
+[profile.release]
+strip = true
+panic = "abort"
+
+[profile.release.package.gtk4]
+opt-level = 1
