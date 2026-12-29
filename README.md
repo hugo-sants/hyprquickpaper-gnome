@@ -2,7 +2,7 @@
 
 A lightweight visual wallpaper selector for GNOME, designed for fast keyboard-driven navigation through large wallpaper collections.
 
-The project provides a standalone GNOME implementation inspired by the workflow and visual approach of [HyprQuickPaper](https://github.com/ilyamiro). It is independently implemented with Python, GTK 4, and PyGObject.
+The project provides a standalone GNOME implementation inspired by the workflow and visual approach of [HyprQuickPaper](https://github.com/ilyamiro). It is independently implemented with Rust, GTK 4, and GStreamer for low memory and CPU usage.
 
 ## Features
 
@@ -17,35 +17,37 @@ The project provides a standalone GNOME implementation inspired by the workflow 
 - Mouse selection and navigation
 - GNOME keyboard shortcut integration
 - Applies static wallpapers through GNOME's desktop background settings
-- Applies animated video wallpapers through Hidamari integration
+- Applies animated video wallpapers through a built-in native Wayland/GStreamer player
 
-## Animated Wallpapers with Hidamari
+## Animated Wallpapers
 
-HyprQuickPaper allows static and animated wallpapers to be selected from the same carousel. Videos are read from the `Hidamari` folder inside the user's Videos directory.
+HyprQuickPaper allows static and animated wallpapers to be selected from the same carousel. By default, videos are read from the same directory as static wallpapers, and a separate video directory can optionally be configured during installation (or via `video_path` in `config.json`).
 
-When a video is selected, Hidamari applies it as an animated wallpaper across all monitors. When a static image is selected, Hidamari's playback is stopped and the selected image is applied as the GNOME wallpaper. Hidamari must be installed to use animated wallpapers.
+When a video is selected, the built-in player (`hyprquickpaper-player`) plays it natively on GNOME Wayland using GStreamer with hardware-accelerated decoding when available. Playback pauses automatically when the desktop is covered by a maximized or fullscreen window or when the session is locked, and the last active video wallpaper is restored on login.
 
-When you return to an image, the picker asks its own background Hidamari server to exit immediately. It keeps the server running if the Hidamari window or tray icon is in use, or if another application started it. This works without the Shell extension.
+When a static image is selected, video playback is stopped and the selected image is applied as the GNOME wallpaper.
 
-### Optional GNOME Shell 51 extension
+#### Memory usage (native player vs. Hidamari)
 
-HyprQuickPaper Fade keeps the picker out of docks that respect GNOME’s window list. This can also hide it from Alt+Tab. The keyboard shortcut still opens the picker.
+Approximate proportional RAM usage (PSS) during hardware-decoded H.264 playback on Wayland:
 
-For static images, the extension waits for GNOME to paint the selected background before fading out the old one over 280 ms. For videos, it keeps the previous background visible while Hidamari starts and fades it out over 360 ms. Both transitions reuse the existing background or video texture and respect the system animation setting.
+| Resolution | Native player | Hidamari (server + player) |
+| ---------- | ------------- | -------------------------- |
+| 1080p      | ~38 MB        | ~285 MB                    |
+| 1440p      | ~41 MB        | ~300 MB                    |
+| 4K         | ~45 MB        | ~335 MB                    |
 
-On a single display at 100% scale with zoom enabled, the extension can reuse decoded RGB data for large JPEG and PNG backgrounds in `$XDG_CACHE_HOME/hyprquickpaper/backgrounds` (normally `~/.cache/hyprquickpaper/backgrounds`). The disk cache has a 256 MiB budget and skips writes on RAM filesystems or when less than 1 GiB is free. You can remove this directory without affecting your originals or thumbnails.
+### GNOME Shell 51 extension
 
-Without the extension, the picker appears as a regular window. GNOME handles image transitions and Hidamari handles video playback.
+HyprQuickPaper Fade integrates the native Wayland video player into the GNOME desktop layer, hides the picker from docks and window lists (while keeping the keyboard shortcut working), and handles smooth transitions between static and animated wallpapers.
 
-From the project directory, install the extension for your user.
+It also optimizes loading of large JPEG and PNG backgrounds on single-monitor setups by reusing cached decoded images under `$XDG_CACHE_HOME/hyprquickpaper/backgrounds`. You can remove that cache directory at any time without affecting your originals or thumbnails.
+
+The extension is installed by default by `make install` (or individually with `make install-extension`). Sign out and back in after installing or updating the extension, then run:
 
 ```sh
-dest="$HOME/.local/share/gnome-shell/extensions/hyprquickpaper-fade@hugo-sants.github.com"
-mkdir -p "$dest"
-install -m 644 extension/metadata.json extension/extension.js extension/texture.js extension/decode.js "$dest/"
+gnome-extensions enable hyprquickpaper-fade@hugo-sants.github.com
 ```
-
-Sign out and back in after installing or updating the extension. Then run `gnome-extensions enable hyprquickpaper-fade@hugo-sants.github.com`. To remove the extension, run `gnome-extensions uninstall hyprquickpaper-fade@hugo-sants.github.com`.
 
 ## Screenshots
 
@@ -67,22 +69,28 @@ Sign out and back in after installing or updating the extension. Then run `gnome
 
 ## Requirements
 
-- Python 3
+- Rust toolchain (`cargo` and `rustc`)
 - GTK 4.14 or newer
-- PyGObject
-- Pycairo
-- GdkPixbuf
-- GNOME `gsettings`
+- GLib / GIO and GdkPixbuf
+- GStreamer 1.24 or newer (`base`, `good`, `bad`, and `gtk4` plugins)
+- `ffmpeg` / `ffprobe`
+- GNOME `gsettings` and `gnome-extensions`
 
 #### Fedora
 
 ```bash
 sudo dnf install \
-    gtk4 \
-    python3-gobject \
-    python3-cairo \
-    glib2 \
-    gdk-pixbuf2
+    rust \
+    cargo \
+    gcc \
+    pkgconf-pkg-config \
+    gtk4-devel \
+    gstreamer1-devel \
+    gstreamer1-plugins-base \
+    gstreamer1-plugins-good \
+    gstreamer1-plugins-bad-free \
+    gstreamer1-plugin-gtk4 \
+    ffmpeg-free
 ```
 
 #### Ubuntu / Debian
@@ -90,27 +98,37 @@ sudo dnf install \
 ```bash
 sudo apt update
 sudo apt install \
-    python3 \
-    python3-gi \
-    python3-cairo \
-    python3-gi-cairo \
-    gir1.2-gtk-4.0 \
-    libglib2.0-bin \
-    gir1.2-gdkpixbuf-2.0
+    cargo \
+    pkg-config \
+    build-essential \
+    libgtk-4-dev \
+    libgstreamer1.0-dev \
+    libgstreamer-plugins-base1.0-dev \
+    gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad \
+    gstreamer1.0-gtk4 \
+    gstreamer1.0-vaapi \
+    ffmpeg \
+    libglib2.0-bin
 ```
 
 #### Arch Linux
 
 ```bash
 sudo pacman -S \
+    rust \
+    pkgconf \
     gtk4 \
-    python-gobject \
-    python-cairo \
-    glib2 \
-    gdk-pixbuf2
+    gstreamer \
+    gst-plugins-base \
+    gst-plugins-good \
+    gst-plugins-bad \
+    gst-plugin-gtk \
+    ffmpeg \
+    glib2
 ```
 
-Other distributions may require equivalent packages, including GdkPixbuf and GTK 4 introspection data.
+Other distributions may require equivalent GTK 4, GStreamer, FFmpeg, and Rust development packages.
 
 ## Installation
 
@@ -122,30 +140,31 @@ cd hyprquickpaper-gnome
 make install
 ```
 
-The application is installed to:
+The binaries and configuration are installed to:
 
 ```text
 ~/.local/share/hyprquickpaper-gnome
 ```
 
-The installer asks where your wallpapers are stored and which GNOME keyboard shortcut should open the selector.
-
-The default shortcut is:
+The GNOME Shell extension is also installed by default to:
 
 ```text
-Super+W
+~/.local/share/gnome-shell/extensions/hyprquickpaper-fade@hugo-sants.github.com
 ```
 
-GNOME accelerator syntax can also be used, for example:
+During installation, you will be asked for:
 
-```text
-<Super>w
-<Super><Alt>w
+- Wallpaper directory (defaults to `Pictures/Wallpapers`)
+- Video wallpaper directory (defaults to the same directory as static wallpapers)
+- GNOME keyboard shortcut (defaults to `<Super>w` / `Super+W`)
+
+GNOME accelerator syntax can be used for the shortcut, for example `<Super>w` or `<Super><Alt>w`. The installer preserves existing custom shortcuts and points the shortcut to the installed binary rather than the source directory.
+
+After installing or updating, sign out and back in, then enable the extension:
+
+```bash
+gnome-extensions enable hyprquickpaper-fade@hugo-sants.github.com
 ```
-
-The installer preserves existing custom shortcuts.
-
-The shortcut created by the installer points to the installed application rather than the source directory.
 
 ## GNOME Keyboard Shortcut
 
@@ -201,10 +220,10 @@ To remove the installed application:
 make uninstall
 ```
 
-This removes the installed application from:
+This removes the installed binaries and GNOME shortcut from `~/.local/share/hyprquickpaper-gnome`. Preferences, thumbnails, and wallpaper files are not removed.
 
-```text
-~/.local/share/hyprquickpaper-gnome
+The GNOME Shell extension is not removed automatically by `make uninstall`. Remove it manually in GNOME Extensions settings or with:
+
+```bash
+make uninstall-extension
 ```
-
-Wallpaper files themselves are not removed.
