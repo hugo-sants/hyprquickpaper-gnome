@@ -6,7 +6,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Signals from 'resource:///org/gnome/shell/misc/signals.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {hidamariStill, WallpaperTextures} from './texture.js';
+import {WallpaperTextures} from './texture.js';
 
 import {DesktopSession, OBJECT, PLAYER} from './desktop-session.js';
 
@@ -71,9 +71,8 @@ export default class WallpaperFade extends Extension {
                     this.rememberImage(target);
                 if (St.Settings.get().enable_animations)
                     this.prepare(target);
-                const cover = this.covers.get(0);
-                if (target || cover)
-                    this.textures.prepare(target, !!cover?.fromPlayer);
+                if (target)
+                    this.textures.prepare(target);
             });
 
         this.hiddenPickers = new Set();
@@ -195,10 +194,6 @@ export default class WallpaperFade extends Extension {
                 if (cover.timer)
                     GLib.source_remove(cover.timer);
                 cover.content = null;
-                const pending = manager._newBackgroundActor?.content?.background;
-                const outgoing = manager.backgroundActor?.content?.background?._file;
-                if (!target && player && pending && hidamariStill(outgoing))
-                    releaseTexture(pending, outgoing);
                 if (this.covers.delete(monitor.index) && !this.covers.size)
                     this.clear();
             });
@@ -239,7 +234,6 @@ export default class WallpaperFade extends Extension {
             cover.hide();
         }
 
-        // Hidamari can restore an intermediate background when its window closes.
         manager.connectObject('changed', () => {
             if (target && !player && !matches()) {
                 cover.destroy();
@@ -259,8 +253,6 @@ export default class WallpaperFade extends Extension {
                 if (users === 2)
                     cover.connect('destroy', release);
             }
-            if (player && hidamariStill(outgoing))
-                releaseTexture(manager.backgroundActor.content.background, outgoing);
             previous.hide();
             previous = manager.backgroundActor;
             cover.show();

@@ -85,9 +85,7 @@ const file = Gio.File.new_for_path(ARGV[0]);
 const input = file.read(null);
 let cached;
 try {
-    if (file.get_parent().get_basename() !== 'hidamari' ||
-        !/^static-[0-9]{6}\.png$/.test(file.get_basename()))
-        cached = cacheFile(file);
+    cached = cacheFile(file);
     if (cached)
         restore(cached, output);
 } catch {
