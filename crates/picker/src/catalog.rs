@@ -310,3 +310,50 @@ pub fn build(c: &Value, cache: &Path, names: Vec<String>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn video_thumbnail_timestamp() {
+        assert_eq!(video_timestamp(314.), 100.);
+        assert_eq!(video_timestamp(0.02), 0.);
+    }
+    #[test]
+    fn default_video_dir_matches_wallpaper_dir() {
+        let config = json!({"wallpaper_path": "/wallpapers", "video_path": ""});
+        assert_eq!(videos(&config), PathBuf::from("/wallpapers"));
+        let custom = json!({"wallpaper_path": "/wallpapers", "video_path": "/videos"});
+        assert_eq!(videos(&custom), PathBuf::from("/videos"));
+    }
+    #[test]
+    fn discover_and_refresh() {
+        let base = std::env::temp_dir().join(format!("hqp-catalog-{}", glib::uuid_string_random()));
+        let cache = base.join("cache");
+        let input = base.join("collection");
+        fs::create_dir_all(&input).unwrap();
+        let config = json!({"wallpaper_path":input,"video_path":input});
+        let src = input.join("snow.MP4.jpg");
+        let png = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 32, 20).unwrap();
+        png.fill(0x506070ff);
+        png.savev(&src, "jpeg", &[("quality", "85")]).unwrap();
+        let original = fs::read(&src).unwrap();
+        let video = input.join("snow.MP4");
+        fs::write(&video, []).unwrap();
+        let items = discover(&config, &cache);
+        assert_eq!(items.len(), 2);
+        assert_ne!(items[0].thumb, items[1].thumb);
+        fs::remove_file(video).unwrap();
+        build(&config, &cache, vec![]).unwrap();
+        let meta = cache.join("metadata.json");
+        let walls = discover(&config, &cache);
+        assert!(!stale(&walls, &read_json(&meta)));
+        let before = (stamp(&meta), stamp(&walls[0].thumb));
+        build(&config, &cache, vec![]).unwrap();
+        assert_eq!((stamp(&meta), stamp(&walls[0].thumb)), before);
+        fs::remove_file(&walls[0].thumb).unwrap();
+        assert!(stale(&walls, &read_json(&meta)));
+        assert_eq!(fs::read(src).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+}

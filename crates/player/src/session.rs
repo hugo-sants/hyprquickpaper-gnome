@@ -60,3 +60,39 @@ impl Pause {
         self.manual || self.covered
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unchanged_missing_and_invalid_video() {
+        let work = std::env::temp_dir().join(format!("hqp-state-{}", std::process::id()));
+        fs::create_dir(&work).unwrap();
+        let state = work.join("last-video");
+        let video = work.join("teste com espaços.mp4");
+        assert!(read(&state).is_none());
+        assert!(store(&state, Path::new("relative.mp4")).is_err());
+        fs::write(&video, []).unwrap();
+        store(&state, &video).unwrap();
+        let t = fs::metadata(&state).unwrap().modified().unwrap();
+        store(&state, &video).unwrap();
+        assert_eq!(read(&state).unwrap(), video);
+        assert_eq!(fs::metadata(&state).unwrap().modified().unwrap(), t);
+        fs::remove_file(&video).unwrap();
+        assert!(read(&state).is_none());
+        fs::remove_file(state).unwrap();
+        fs::remove_dir(work).unwrap();
+    }
+    #[test]
+    fn restore_only_automatic_pause() {
+        for manual in [false, true] {
+            let mut p = Pause {
+                manual,
+                covered: true,
+            };
+            assert!(p.active());
+            p.covered = false;
+            assert_eq!(p.active(), manual);
+        }
+    }
+}

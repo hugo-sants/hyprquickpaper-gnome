@@ -181,3 +181,8 @@ impl State {
         self.area.add_controller(scroll);
     }
 }
+
+#[test]
+fn accented_search() {
+    assert_eq!(norm("  PÔR do Sol  "), "por do sol");
+}

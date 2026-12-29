@@ -131,3 +131,33 @@ pub fn check_input(sink: &gst::Element, size: (i32, i32)) -> Result<()> {
     .ok_or("Cannot validate DMA-BUF caps")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserve_crop_and_color() {
+        gst::init().unwrap();
+        let mut s = gst::Structure::builder("video/x-raw")
+            .field("format", "DMA_DRM")
+            .field("width", 3840i32)
+            .field("height", 2160i32)
+            .field("drm-format", "NV12:0x0100000000000002")
+            .build();
+        assert_eq!(compatible(&s, (1920, 1080)).as_deref(), Some("2:3:7:1"));
+        assert!(compatible(&s, (1280, 1024)).is_none());
+        s.set("colorimetry", "bt2100-pq");
+        assert!(compatible(&s, (1920, 1080)).is_none());
+        s.set("colorimetry", "bt709");
+        assert_eq!(compatible(&s, (1920, 1080)).as_deref(), Some("2:3:7:1"));
+        s.set("colorimetry", "1:3:5:1");
+        assert_eq!(compatible(&s, (1920, 1080)).as_deref(), Some("1:3:7:1"));
+        s.set("colorimetry", "bt601");
+        assert_eq!(compatible(&s, (1920, 1080)).as_deref(), Some("2:4:7:1"));
+        s.set("pixel-aspect-ratio", gst::Fraction::new(4, 3));
+        assert!(compatible(&s, (1920, 1080)).is_none());
+        s.set("pixel-aspect-ratio", gst::Fraction::new(1, 1));
+        s.set("drm-format", "P010");
+        assert!(compatible(&s, (1920, 1080)).is_none());
+    }
+}

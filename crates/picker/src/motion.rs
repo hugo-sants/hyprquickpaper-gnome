@@ -97,3 +97,48 @@ impl Motion {
         true
     }
 }
+#[test]
+fn reverse_within_frame() {
+    let mut a = Motion::at(3);
+    a.target((40., 4.), 0, 0);
+    a.target((0., 3.), 7000, 0);
+    let mut b = Motion::at(3);
+    b.target((40., 4.), 0, 0);
+    b.tick(7000, 268., 12, 0.);
+    b.target((0., 3.), 7000, 7000);
+    for t in (16667..900000).step_by(16667) {
+        a.tick(t, 268., 12, 0.);
+        b.tick(t, 268., 12, 0.);
+        assert_eq!(a.selection.pos, b.selection.pos);
+        assert_eq!(a.x.pos, b.x.pos);
+    }
+    assert_eq!(a.last, None);
+    assert_eq!(a.selection.pos, 3.);
+}
+
+#[test]
+fn independent_of_frame_rate() {
+    let run = |us| {
+        let mut motion = Motion::at(2);
+        motion.target((262., 3.), 0, 0);
+        for t in (us..=100_000).step_by(us as usize) {
+            motion.tick(t, 262., 13, 0.);
+        }
+        motion
+    };
+    let a = run(10_000);
+    let b = run(20_000);
+    assert!((a.x.pos - b.x.pos).abs() < 1e-9);
+    assert!((a.selection.velocity - b.selection.velocity).abs() < 1e-9);
+}
+#[test]
+fn drag_cancels_queued_navigation() {
+    let mut m = Motion::at(0);
+    m.target((260., 1.), 0, 0);
+    m.target((520., 2.), 5000, 0);
+    m.drag(35., 6000);
+    assert!(m.changes.is_empty());
+    m.tick(18000, 260., 11, 0.);
+    assert_eq!(m.x.pos, 35.);
+    assert_eq!(m.x.velocity, 0.);
+}

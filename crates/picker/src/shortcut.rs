@@ -67,3 +67,11 @@ pub fn configure(binding: Option<&str>) -> Result<()> {
     gio::Settings::sync();
     Ok(())
 }
+
+#[test]
+fn preserves_non_contiguous_shortcuts() {
+    let p = free_path(&[]);
+    assert!(p.ends_with("/custom0/"));
+    let next = free_path(&[p.clone(), p.replace("custom0", "custom2")]);
+    assert!(next.ends_with("/custom1/"));
+}

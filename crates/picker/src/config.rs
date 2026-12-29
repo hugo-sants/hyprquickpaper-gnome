@@ -85,3 +85,18 @@ pub fn validate(c: &Value) -> Result<PathBuf> {
     }
     Ok(cache)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn keep_originals_out_of_cache() {
+        let mut c = json!({"wallpaper_path":"/wallpapers","cache_path":"/wallpapers"});
+        assert!(validate(&c).is_err());
+        c["cache_path"] = json!("/thumbs");
+        assert!(validate(&c).is_ok());
+        c["video_path"] = json!("/thumbs");
+        assert!(validate(&c).is_err());
+    }
+}

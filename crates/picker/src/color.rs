@@ -187,3 +187,15 @@ pub fn analyze(img: &Pixbuf) -> (String, &'static str) {
     let [r, g, b] = dominant(&samples);
     (format!("#{r:02X}{g:02X}{b:02X}"), classify([r, g, b]))
 }
+
+#[test]
+fn palette_and_neutral_groups() {
+    for (name, hex) in COLORS {
+        let rgb =
+            std::array::from_fn(|i| u8::from_str_radix(&hex[1 + i * 2..3 + i * 2], 16).unwrap());
+        assert_eq!(classify(rgb), name);
+    }
+    for value in [0, 63, 128, 192, 255] {
+        assert_eq!(classify([value; 3]), "gray");
+    }
+}

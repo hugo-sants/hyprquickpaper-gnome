@@ -240,3 +240,14 @@ impl State {
         }
     }
 }
+
+#[test]
+fn bounded_residency_keeps_visible_cards() {
+    let layout = Layout::new(1920, 678, &serde_json::json!({}));
+    assert_eq!(capacity(layout, 3), 3);
+    for count in [100, 1000, 100_000] {
+        let limit = capacity(layout, count);
+        assert!(limit >= (2 * (layout.count / 2 + 2) + 1) as usize);
+        assert!(limit <= (2 * layout.count + 8) as usize);
+    }
+}

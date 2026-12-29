@@ -146,3 +146,19 @@ pub fn load(path: &Path, g: Layout) -> Option<Loaded> {
         });
     (stamp(path) == Some(initial)).then_some((image, mask, pending))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn damaged_mask_is_never_displayed() {
+        let dir = std::env::temp_dir().join(format!("mask-{}", glib::uuid_string_random()));
+        let file = dir.join("a.raw");
+        store(file.clone(), glib::Bytes::from_static(b"rgba")).unwrap();
+        assert_eq!(cached(&file, 4).unwrap().as_ref(), b"rgba");
+        assert!(cached(&file, 3).is_none());
+        fs::write(&file, [0; 36]).unwrap();
+        assert!(cached(&file, 4).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

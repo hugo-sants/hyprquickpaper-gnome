@@ -243,3 +243,68 @@ pub(super) fn iso_container(path: &Path) -> bool {
                 .any(|s| ext.eq_ignore_ascii_case(s))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{sdr_colorimetry, Decoder};
+    #[test]
+    fn choose_acceleration() {
+        assert_eq!(Decoder::choose(None, true).unwrap(), Decoder::Hardware);
+        assert_eq!(Decoder::choose(None, false).unwrap(), Decoder::Software);
+        assert_eq!(
+            Decoder::choose(Some("cpu"), true).unwrap(),
+            Decoder::Software
+        );
+    }
+    #[test]
+    fn explicit_profile_requires_support() {
+        assert!(Decoder::choose(Some("direct"), false).is_err());
+        assert!(Decoder::choose(Some("unknown"), true).is_err());
+    }
+    #[test]
+    fn directly_link_hardware_decoder() {
+        let (name, chain) = Decoder::Hardware.chain();
+        assert_eq!(name, chain);
+        assert_eq!(name, "vah264dec");
+    }
+    #[test]
+    fn normalize_sdr_and_preserve_hdr() {
+        gst::init().unwrap();
+        let mut s = gst::Structure::builder("video/x-raw")
+            .field("format", "DMA_DRM")
+            .field("drm-format", "NV12:0x0100000000000002")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .build();
+        assert_eq!(sdr_colorimetry(&s).as_deref(), Some("2:3:7:1"));
+        s.set("colorimetry", "bt709");
+        assert_eq!(sdr_colorimetry(&s).as_deref(), Some("2:3:7:1"));
+        s.set("colorimetry", "1:3:5:1");
+        assert_eq!(sdr_colorimetry(&s).as_deref(), Some("1:3:7:1"));
+        s.set("colorimetry", "bt601");
+        assert_eq!(sdr_colorimetry(&s).as_deref(), Some("2:4:7:1"));
+        s.set("colorimetry", "1:4:5:4");
+        assert_eq!(sdr_colorimetry(&s).as_deref(), Some("1:4:7:1"));
+        s.set("colorimetry", "bt2100-pq");
+        assert_eq!(sdr_colorimetry(&s), None);
+        s.set("colorimetry", "bt2100-hlg");
+        assert_eq!(sdr_colorimetry(&s), None);
+        s.set("colorimetry", "bt2020");
+        assert_eq!(sdr_colorimetry(&s), None);
+
+        let sd = gst::Structure::builder("video/x-raw")
+            .field("format", "NV12")
+            .field("width", 640i32)
+            .field("height", 480i32)
+            .build();
+        assert_eq!(sdr_colorimetry(&sd).as_deref(), Some("2:4:7:1"));
+
+        let rgb = gst::Structure::builder("video/x-raw")
+            .field("format", "BGRA")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .field("colorimetry", "1:1:5:1")
+            .build();
+        assert_eq!(sdr_colorimetry(&rgb).as_deref(), Some("sRGB"));
+    }
+}
