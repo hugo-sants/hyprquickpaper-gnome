@@ -3,6 +3,7 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import {OverviewBackground} from './overview.js';
 
 export const PLAYER = 'io.github.hugo_sants.HyprQuickPaper.Player';
 export const OBJECT = '/io/github/hugo_sants/HyprQuickPaper/Player';
@@ -104,7 +105,11 @@ export class DesktopSession {
         this._refresh = () => this._queue();
         window.connectObject('position-changed', this._refresh, this);
         global.workspace_manager.connectObject('active-workspace-changed', this._refresh, this);
-        Main.overview.connectObject('showing', this._refresh, 'hidden', this._refresh, this);
+        Main.overview.connectObject('showing', () => this._showOverview(),
+            'hidden', () => {
+                this._clearOverview();
+                this._queue();
+            }, this);
         Main.sessionMode.connectObject('updated', this._refresh, this);
         global.display.connectObject('window-created', (_display, w) => this._watch(w),
             'in-fullscreen-changed', this._refresh, 'notify::focus-window', () => {
@@ -117,7 +122,27 @@ export class DesktopSession {
     }
 
     ready() {
+        this._preview?.refresh();
         this._queue();
+    }
+
+    _showOverview(defer = false) {
+        this._cover(true);
+        if (this._preview)
+            return;
+        const view = Main.overview._overview?.controls?._workspacesDisplay?._getPrimaryView?.();
+        if (!view)
+            return;
+        this._preview = new OverviewBackground(view, this._actor);
+        if (defer)
+            this._preview.refresh();
+        else
+            this._preview.capture();
+    }
+
+    _clearOverview() {
+        this._preview?.destroy();
+        this._preview = null;
     }
 
     _watch(w) {
@@ -149,6 +174,10 @@ export class DesktopSession {
 
     _sync() {
         const monitor = Main.layoutManager.monitors[0];
+        if (Main.overview.visible) {
+            this._showOverview(true);
+            return;
+        }
         if (!monitor || !this._actor?.mapped)
             return;
         const window = this._actor.get_meta_window();
@@ -164,7 +193,7 @@ export class DesktopSession {
             window.move_resize_frame(false, monitor.x, monitor.y, monitor.width, monitor.height);
         const workspace = global.workspace_manager.get_active_workspace();
         let covered = Main.sessionMode.isLocked === true;
-        if (!covered && !Main.overview.visible) {
+        if (!covered) {
             for (const w of this._windows) {
                 if (!w.mapped || w.minimized || !w.located_on_workspace(workspace) ||
                     w.get_monitor() !== monitor.index || !w.showing_on_its_workspace())
@@ -207,6 +236,7 @@ export class DesktopSession {
         for (const source of [this._actor, this._actor.get_meta_window(), global.display,
             global.workspace_manager, Main.overview, Main.sessionMode])
             source?.disconnectObject(this);
+        this._clearOverview();
         this._composition?.destroy();
         this._composition = null;
         this._actor = null;

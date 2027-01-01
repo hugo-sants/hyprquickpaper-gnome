@@ -25,6 +25,8 @@ HyprQuickPaper allows static and animated wallpapers to be selected from the sam
 
 When a video is selected, the built-in player (`hyprquickpaper-player`) plays it natively on GNOME Wayland using GStreamer with hardware-accelerated decoding when available. Playback pauses automatically when the desktop is covered by a maximized or fullscreen window or when the session is locked, and the last active video wallpaper is restored on login.
 
+Opening the GNOME Activities overview pauses playback and shows a still frame from the current video on every workspace. Closing the overview preserves a manual pause.
+
 When a static image is selected, video playback is stopped and the selected image is applied as the GNOME wallpaper.
 
 #### Memory usage (native player vs. Hidamari)
