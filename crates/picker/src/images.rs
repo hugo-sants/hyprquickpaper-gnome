@@ -1,4 +1,4 @@
-use crate::render::Layout;
+use crate::render::{edge_ramp, Layout, SIDE_RADIUS};
 use gtk::{cairo, gdk, gdk_pixbuf::Pixbuf, glib, prelude::*};
 use std::{
     fs,
@@ -76,28 +76,35 @@ pub fn store(path: PathBuf, bytes: glib::Bytes) -> std::io::Result<()> {
 
 fn pixels(path: &Path, g: Layout) -> Option<glib::Bytes> {
     let p = Pixbuf::from_file(path).ok()?;
-    let (w, h) = g.mask_size();
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
-    let offset = g.h * g.shear;
-    let cw = g.tile + offset;
+    let (w, h) = g.mask_size(Some(p.width()));
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
+    let inset = g.mask_inset(w);
+    let cw = g.tile + g.h * g.shear;
     let (iw, ih) = (p.width() as f64, p.height() as f64);
     let scale = (cw / iw).max(g.h / ih);
     {
         let ctx = cairo::Context::new(&surface).ok()?;
-        ctx.move_to(offset, 0.);
-        ctx.line_to(cw, 0.);
-        ctx.line_to(g.tile, g.h);
-        ctx.line_to(0., g.h);
-        ctx.close_path();
-        ctx.clip();
-        ctx.translate((cw - iw * scale) / 2., (g.h - ih * scale) / 2.);
+        ctx.translate(inset + (cw - iw * scale) / 2., (g.h - ih * scale) / 2.);
         ctx.scale(scale, scale);
         ctx.set_source_pixbuf(&p, 0., 0.);
-        ctx.source().set_filter(cairo::Filter::Nearest);
-        ctx.paint().ok()?;
+        let source = ctx.source();
+        source.set_extend(cairo::Extend::Pad);
+        source.set_filter(cairo::Filter::Bilinear);
+        ctx.identity_matrix();
+        if g.shear == 0. {
+            ctx.rectangle(0., 0., g.tile, g.h);
+            ctx.fill().ok()?;
+        } else {
+            let (margin, dx, [a, b, c, d]) = edge_ramp(g.tile, g.shear, SIDE_RADIUS);
+            let start = inset - margin;
+            let mask = cairo::LinearGradient::new(start, g.h, start + dx, g.h + g.shear * dx);
+            for (stop, alpha) in [(a, 0.), (b, 1.), (c, 1.), (d, 0.)] {
+                mask.add_color_stop_rgba(stop, 1., 1., 1., alpha);
+            }
+            ctx.mask(&mask).ok()?;
+        }
     }
-    let data = surface.data().ok()?.to_vec();
-    Some(glib::Bytes::from_owned(data))
+    Some(glib::Bytes::from_owned(surface.take_data().ok()?))
 }
 
 pub type Loaded = (
@@ -108,9 +115,9 @@ pub type Loaded = (
 pub fn load(path: &Path, g: Layout) -> Option<Loaded> {
     let initial = stamp(path)?;
     let image = gdk::Texture::from_filename(path).ok()?;
-    let (w, h) = g.mask_size();
+    let (w, h) = g.mask_size(Some(image.width()));
     let key = format!(
-        "rust-mask-v1:{:?}:{:?}:{}:{}:{}:{w}:{h}",
+        "rust-mask-v3:{:?}:{:?}:{}:{}:{}:{w}:{h}",
         path,
         initial,
         g.tile.to_bits(),
@@ -150,6 +157,63 @@ pub fn load(path: &Path, g: Layout) -> Option<Loaded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagonal_coverage_preserves_width_and_softens_only_edges() {
+        let path = std::env::temp_dir().join(format!("tile-{}.png", glib::uuid_string_random()));
+        let white = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 8, 8).unwrap();
+        white.fill(0xffffffff);
+        white.savev(&path, "png", &[]).unwrap();
+        let g = Layout::new(1920, 678, &serde_json::json!({"shear": 0.3}));
+        let pixels = pixels(&path, g);
+        fs::remove_file(path).unwrap();
+        let data = pixels.unwrap();
+        let (w, h) = g.mask_size(Some(white.width()));
+        let alpha = if cfg!(target_endian = "little") { 3 } else { 0 };
+        for y in 6..h - 6 {
+            let row = &data[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+            let left = g.mask_inset(w) + (g.h - y as f64 - 0.5) * g.shear;
+            let mut coverage = 0.;
+            for (x, &a) in row[alpha..].iter().step_by(4).enumerate() {
+                let pos = x as f64 + 0.5 - left;
+                let expected = (0.5 + pos.min(g.tile - pos) / (2. * SIDE_RADIUS)).clamp(0., 1.);
+                let actual = f64::from(a) / 255.;
+                assert!((actual - expected).abs() < 0.01);
+                coverage += actual;
+            }
+            assert!((coverage - g.tile).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn native_crop_keeps_detail_until_composition() {
+        let path = std::env::temp_dir().join(format!("step-{}.png", glib::uuid_string_random()));
+        let image = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 888, 500).unwrap();
+        image.fill(0x000000ff);
+        image.new_subpixbuf(444, 0, 444, 500).fill(0xffffffff);
+        image.savev(&path, "png", &[]).unwrap();
+        let g = Layout::new(1852, 678, &serde_json::json!({"shear": 0.3}));
+        let data = pixels(&path, g);
+        fs::remove_file(path).unwrap();
+        let data = data.unwrap();
+        let (w, h) = g.mask_size(Some(image.width()));
+        assert_eq!(w % 2, 0);
+        let x = w / 2;
+        let sample = |column| data[((h / 2 * w + column) * 4 + 1) as usize];
+        assert_eq!(sample(x - 1), 0);
+        assert_eq!(sample(x), 255);
+        for width in [888, 889] {
+            for screen in [1852, 1920] {
+                let layout = Layout::new(screen, 678, &serde_json::json!({"shear": 0.3}));
+                let (w, _) = layout.mask_size(Some(width));
+                assert_eq!((width - w) % 2, 0);
+                assert!(w <= layout.mask_size(None).0);
+                let crop = (w - width) as f64 / 2. - layout.mask_inset(w);
+                let ideal = (layout.tile + layout.h * layout.shear - width as f64) / 2.;
+                assert!((crop - ideal).abs() < 1e-6);
+            }
+        }
+    }
+
     #[test]
     fn damaged_mask_is_never_displayed() {
         let dir = std::env::temp_dir().join(format!("mask-{}", glib::uuid_string_random()));

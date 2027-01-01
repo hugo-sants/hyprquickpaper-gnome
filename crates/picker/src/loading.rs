@@ -1,7 +1,7 @@
 use super::*;
 
 fn capacity(g: Layout, len: usize) -> usize {
-    let (w, h) = g.mask_size();
+    let (w, h) = g.mask_size(None);
     let budget = (80 * 1024 * 1024
         / (2_000_000 + (w as usize).saturating_mul(h as usize).saturating_mul(4)))
     .max(1);

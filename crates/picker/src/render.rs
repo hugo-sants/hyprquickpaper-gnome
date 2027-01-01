@@ -90,11 +90,21 @@ impl Layout {
     pub fn target(&self, i: f64) -> f64 {
         i * self.step + self.tile / 2. - self.width / 2.
     }
-    pub fn mask_size(&self) -> (i32, i32) {
-        (
-            (self.tile + self.shear * self.h).ceil() as i32,
-            self.h.ceil() as i32,
-        )
+    pub fn mask_size(&self, image_width: Option<i32>) -> (i32, i32) {
+        let mut width = (self.tile + self.shear * self.h).ceil() as i32;
+        // Matching parity keeps a centered 1:1 crop on whole source pixels.
+        // When budgeting without an image, reserve the extra column.
+        if self.shear != 0. && image_width.is_none_or(|iw| iw % 2 != width % 2) {
+            width += 1;
+        }
+        (width, self.h.ceil() as i32)
+    }
+    pub fn mask_inset(&self, width: i32) -> f64 {
+        if self.shear == 0. {
+            0.
+        } else {
+            (width as f64 - (self.tile + self.shear * self.h)) / 2.
+        }
     }
 }
 pub struct Card {
@@ -117,19 +127,33 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
 fn point(x: f64, y: f64) -> Point {
     Point::new(x as f32, y as f32)
 }
-fn band(s: &Snapshot, x: f64, y: f64, w: f64, h: f64, k: f64, color: gdk::RGBA) {
-    let span = w + 2.;
-    let a = 0.75 / span;
-    let b = 1.25 / span;
+pub(super) const SIDE_RADIUS: f64 = 1.5;
+
+// Both Cairo and GSK use the same perpendicular gradient. The transparent
+// margin on either side lets the alpha ramp straddle the actual edge.
+pub(super) fn edge_ramp(width: f64, shear: f64, radius: f64) -> (f64, f64, [f64; 4]) {
+    let margin = radius.max(1.);
+    let span = width + 2. * margin;
+    let radius = radius.min(width / 2.);
+    let outer = (margin - radius) / span;
+    let inner = (margin + radius) / span;
+    (
+        margin,
+        span / (1. + shear * shear),
+        [outer, inner, 1. - inner, 1. - outer],
+    )
+}
+
+fn band(s: &Snapshot, (x, y, w, h): (f64, f64, f64, f64), k: f64, color: gdk::RGBA, radius: f64) {
+    let (margin, dx, [a, b, c, d]) = edge_ramp(w, k, radius);
     let mut alpha = color;
     alpha.set_alpha(0.);
-    let dx = span / (1. + k * k);
-    let x = x - 1.;
+    let x = x - margin;
     let bottom = y + h;
-    let stops = [(a, alpha), (b, color), (1. - b, color), (1. - a, alpha)]
+    let stops = [(a, alpha), (b, color), (c, color), (d, alpha)]
         .map(|(t, c)| gsk::ColorStop::new(t as f32, c));
     s.append_linear_gradient(
-        &rect(x, y, span + k * h, h),
+        &rect(x, y, w + 2. * margin + k * h, h),
         &point(x, bottom),
         &point(x + dx, bottom + k * dx),
         &stops,
@@ -138,7 +162,7 @@ fn band(s: &Snapshot, x: f64, y: f64, w: f64, h: f64, k: f64, color: gdk::RGBA) 
 
 #[derive(Clone, Copy)]
 struct RenderOptions {
-    vulkan: bool,
+    cache_node: bool,
     animate_on_gpu: bool,
 }
 
@@ -154,9 +178,10 @@ fn draw(st: &State, s: &Snapshot) {
             .window
             .renderer()
             .is_some_and(|r| r.type_().name() == "GskVulkanRenderer");
-    let gpu = vk && st.window.surface().is_some_and(|surf| surf.scale() == 1.);
+    let native_scale = st.window.surface().is_some_and(|surf| surf.scale() == 1.);
+    let gpu = vk && native_scale;
     let options = RenderOptions {
-        vulkan: vk,
+        cache_node: gpu,
         animate_on_gpu: gpu && m.last.is_some(),
     };
     let cards = st.cards.borrow();
@@ -185,7 +210,7 @@ fn draw(st: &State, s: &Snapshot) {
 }
 
 fn tile(s: &Snapshot, c: &Card, g: Layout, x: f64, d: f64, selected: bool, options: RenderOptions) {
-    use gsk::ScalingFilter::{Linear, Nearest};
+    use gsk::ScalingFilter::Linear;
     let p = (1. - d).max(0.);
     let w = g.tile * (1. + g.expand * p);
     let h = g.h * (1. + g.vertical * p);
@@ -196,16 +221,25 @@ fn tile(s: &Snapshot, c: &Card, g: Layout, x: f64, d: f64, selected: bool, optio
     let right = start + w - shear / 2.;
     let cw = w + shear;
     if let Some(mask) = c.mask.as_ref().filter(|_| p <= 1e-6) {
-        if options.vulkan && p == 0. {
+        // Apply the fractional offset once, when sampling the cached texture.
+        let left = left - g.mask_inset(mask.width());
+        let bounds = |x, y| {
+            if g.shear == 0. {
+                rect(x, y, cw, h)
+            } else {
+                rect(x, y, mask.width() as f64, mask.height() as f64)
+            }
+        };
+        if options.cache_node && p == 0. {
             let node = c
                 .node
-                .get_or_init(|| gsk::TextureScaleNode::new(mask, &rect(0., 0., cw, h), Nearest));
+                .get_or_init(|| gsk::TextureScaleNode::new(mask, &bounds(0., 0.), Linear));
             s.save();
             s.translate(&point(left, top));
             s.append_node(node);
             s.restore();
         } else {
-            s.append_scaled_texture(mask, Nearest, &rect(left, top, cw, h));
+            s.append_scaled_texture(mask, Linear, &bounds(left, top));
         }
         return;
     }
@@ -218,7 +252,6 @@ fn tile(s: &Snapshot, c: &Card, g: Layout, x: f64, d: f64, selected: bool, optio
         iw * scale,
         ih * scale,
     );
-    let filter = if d < 0.5 { Linear } else { Nearest };
     let inset = 2. * 1f64.hypot(g.shear);
     if options.animate_on_gpu
         && d < 1.
@@ -238,12 +271,10 @@ fn tile(s: &Snapshot, c: &Card, g: Layout, x: f64, d: f64, selected: bool, optio
             let offset = inset + g.shear * 2.;
             band(
                 s,
-                x - offset,
-                y - 2.,
-                width + 2. * inset,
-                height + 4.,
+                (x - offset, y - 2., width + 2. * inset, height + 4.),
                 g.shear,
                 g.border,
+                0.25,
             );
             x += offset;
             y += 2.;
@@ -251,9 +282,14 @@ fn tile(s: &Snapshot, c: &Card, g: Layout, x: f64, d: f64, selected: bool, optio
             height -= 4.;
         }
         s.push_mask(gsk::MaskMode::Alpha);
-        band(s, x, y, width, height, g.shear, gdk::RGBA::WHITE);
+        let radius = if selected || g.shear == 0. {
+            0.25
+        } else {
+            SIDE_RADIUS
+        };
+        band(s, (x, y, width, height), g.shear, gdk::RGBA::WHITE, radius);
         s.pop();
-        s.append_scaled_texture(t, filter, &bounds);
+        s.append_scaled_texture(t, Linear, &bounds);
         s.pop();
         return;
     }
@@ -265,7 +301,7 @@ fn tile(s: &Snapshot, c: &Card, g: Layout, x: f64, d: f64, selected: bool, optio
     path.close();
     let path = path.to_path();
     s.push_fill(&path, gsk::FillRule::Winding);
-    s.append_scaled_texture(t, filter, &bounds);
+    s.append_scaled_texture(t, Linear, &bounds);
     s.pop();
     if selected {
         s.append_stroke(&path, &gsk::Stroke::new(4.), &g.border);
